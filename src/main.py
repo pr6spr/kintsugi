@@ -140,6 +140,8 @@ async def run_scanner(cfg: ScannerConfig, dry_run: bool = False, duration_sec: f
             await discovery_ref[0].handle_proactive_keyword_burst(keyword, count)
 
     catalyst = CatalystDetector(cfg, store, on_keyword_burst=_on_keyword_burst)
+    await catalyst.hydrate_from_store()
+
     watcher = RevivalWatcher(
         config=cfg,
         store=store,
@@ -178,11 +180,12 @@ async def run_scanner(cfg: ScannerConfig, dry_run: bool = False, duration_sec: f
     )
 
     logger.info(
-        "Starting Solana Catalyst Revival Scanner | dry_run=%s | min_age=%.0fm | max_mc=$%.0f | watch_ttl=%.0fh | birdeye=%s | alchemy_fallback=%s | health_port=%s",
+        "Starting Solana Catalyst Revival Scanner | dry_run=%s | min_age=%.0fm | max_mc=$%.0f | watch_ttl=%.0fh | db=%s | birdeye=%s | alchemy_fallback=%s | health_port=%s",
         dry_run,
         cfg.min_token_age_minutes,
         cfg.alert_max_market_cap_usd,
         cfg.watch_ttl_seconds / 3600.0,
+        cfg.db_path,
         "enabled" if birdeye.enabled else "waiting_for_key (auto-hotloads .env)",
         "enabled" if rpc_fallback.enabled else "disabled",
         "off" if dry_run else cfg.health_port,
@@ -258,6 +261,7 @@ async def run_scanner(cfg: ScannerConfig, dry_run: bool = False, duration_sec: f
             if await _sleep_or_stop(stop_evt, 60.0):
                 break
             try:
+                await watcher.flush_to_store()
                 await store.prune_expired()
                 cu_snap = await cu_governor.snapshot()
                 active_kws = list(catalyst.active_keywords().keys())
@@ -299,6 +303,7 @@ async def run_scanner(cfg: ScannerConfig, dry_run: bool = False, duration_sec: f
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await watcher.flush_to_store()
         await shared_http.aclose()
         await store.close()
         logger.info("Scanner stopped cleanly.")

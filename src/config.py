@@ -121,13 +121,18 @@ class ScannerConfig(BaseModel):
         ttl_hours = _env_float("WATCH_TTL_HOURS", 48.0)
         default_ttl_sec = ttl_hours * 3600.0
 
+        raw_db = os.environ.get("CATALYST_DB_PATH", "data/catalyst_scanner.sqlite").strip()
+        resolved_db = Path(raw_db).expanduser()
+        if not resolved_db.is_absolute():
+            resolved_db = (Path.cwd() / resolved_db).resolve()
+
         return cls(
             jupiter_api_key=SecretStr(os.environ.get("JUPITER_API_KEY", "").strip()),
             birdeye_api_key=SecretStr(os.environ.get("BIRDEYE_API_KEY", "").strip()),
             alchemy_rpc_url=SecretStr(os.environ.get("ALCHEMY_RPC_URL", "").strip()),
             telegram_bot_token=SecretStr(os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()),
             telegram_chat_id=chat_id,
-            db_path=Path(os.environ.get("CATALYST_DB_PATH", "data/catalyst_scanner.sqlite")),
+            db_path=resolved_db,
             min_token_age_minutes=_env_float("MIN_TOKEN_AGE_MINUTES", 90.0),
             min_market_cap_usd=_env_float("MIN_MARKET_CAP_USD", 1800.0),
             ingest_max_market_cap_usd=_env_float("INGEST_MAX_MARKET_CAP_USD", 22000.0),

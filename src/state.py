@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
+from typing import Iterable
 import aiosqlite
 
 from src.models import WatchedCandidate
@@ -77,6 +78,13 @@ class StateStore:
                 source_tag TEXT NOT NULL DEFAULT 'screener',
                 og_rank INTEGER,
                 peak_organic_buyers INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS active_catalysts (
+                keyword TEXT PRIMARY KEY,
+                triggered_at REAL NOT NULL,
+                expires_at REAL NOT NULL,
+                last_search_at REAL NOT NULL,
+                mint_count_90s INTEGER NOT NULL
             );
             """
         )
@@ -318,6 +326,65 @@ class StateStore:
         )
         await self._db.commit()
 
+    async def flush_watched_candidates(
+        self, candidates: Iterable[WatchedCandidate]
+    ) -> None:
+        if self._db is None:
+            return
+        rows = [
+            (
+                wc.mint,
+                wc.symbol,
+                wc.name,
+                wc.created_at_ts,
+                wc.age_minutes,
+                wc.enrolled_at,
+                wc.expires_at,
+                wc.hot_until_ts,
+                wc.entry_mcap,
+                wc.silence_minutes,
+                wc.tape_unique_buyers,
+                1 if wc.catalyst_echo else 0,
+                wc.matched_keyword,
+                wc.catalyst_mint_count,
+                wc.source_tag,
+                wc.og_rank,
+                wc.peak_organic_buyers,
+            )
+            for wc in candidates
+        ]
+        if not rows:
+            return
+        await self._db.executemany(
+            """
+            INSERT INTO watched_candidates (
+                mint, symbol, name, created_at_ts, age_minutes,
+                enrolled_at, expires_at, hot_until_ts, entry_mcap,
+                silence_minutes, tape_unique_buyers, catalyst_echo,
+                matched_keyword, catalyst_mint_count, source_tag,
+                og_rank, peak_organic_buyers
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(mint) DO UPDATE SET
+                symbol = excluded.symbol,
+                name = excluded.name,
+                created_at_ts = COALESCE(excluded.created_at_ts, watched_candidates.created_at_ts),
+                age_minutes = excluded.age_minutes,
+                expires_at = excluded.expires_at,
+                hot_until_ts = excluded.hot_until_ts,
+                entry_mcap = excluded.entry_mcap,
+                silence_minutes = excluded.silence_minutes,
+                tape_unique_buyers = excluded.tape_unique_buyers,
+                catalyst_echo = excluded.catalyst_echo,
+                matched_keyword = excluded.matched_keyword,
+                catalyst_mint_count = excluded.catalyst_mint_count,
+                source_tag = excluded.source_tag,
+                og_rank = COALESCE(excluded.og_rank, watched_candidates.og_rank),
+                peak_organic_buyers = excluded.peak_organic_buyers
+            """,
+            rows,
+        )
+        await self._db.commit()
+
     async def load_watched_candidates(
         self, now_ts: float | None = None
     ) -> list[WatchedCandidate]:
@@ -340,8 +407,6 @@ class StateStore:
         ) as cur:
             async for row in cur:
                 mint = str(row[0])
-                if self.is_on_cooldown(mint, now):
-                    continue
                 out.append(
                     WatchedCandidate(
                         mint=mint,
@@ -363,6 +428,52 @@ class StateStore:
                         peak_organic_buyers=int(row[16]),
                     )
                 )
+        return out
+
+    # --- Persistent Active Catalysts ---
+
+    async def upsert_active_catalyst(
+        self,
+        keyword: str,
+        triggered_at: float,
+        expires_at: float,
+        last_search_at: float,
+        mint_count_90s: int,
+    ) -> None:
+        if self._db is None:
+            return
+        await self._db.execute(
+            """
+            INSERT INTO active_catalysts (
+                keyword, triggered_at, expires_at, last_search_at, mint_count_90s
+            ) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(keyword) DO UPDATE SET
+                triggered_at = excluded.triggered_at,
+                expires_at = excluded.expires_at,
+                last_search_at = excluded.last_search_at,
+                mint_count_90s = excluded.mint_count_90s
+            """,
+            (keyword, triggered_at, expires_at, last_search_at, mint_count_90s),
+        )
+        await self._db.commit()
+
+    async def load_active_catalysts(
+        self, now_ts: float | None = None
+    ) -> list[tuple[str, float, float, float, int]]:
+        if self._db is None:
+            return []
+        now = now_ts if now_ts is not None else time.time()
+        out: list[tuple[str, float, float, float, int]] = []
+        async with self._db.execute(
+            """
+            SELECT keyword, triggered_at, expires_at, last_search_at, mint_count_90s
+            FROM active_catalysts
+            WHERE expires_at > ?
+            """,
+            (now,),
+        ) as cur:
+            async for kw, trig, exp, lsearch, cnt in cur:
+                out.append((str(kw), float(trig), float(exp), float(lsearch), int(cnt)))
         return out
 
     # --- Birdeye CU Ledger ---
@@ -409,4 +520,5 @@ class StateStore:
             await self._db.execute("DELETE FROM young_mints WHERE eligible_at <= ?", (now,))
             await self._db.execute("DELETE FROM rejected_mints WHERE expires_at <= ?", (now,))
             await self._db.execute("DELETE FROM watched_candidates WHERE expires_at <= ?", (now,))
+            await self._db.execute("DELETE FROM active_catalysts WHERE expires_at <= ?", (now,))
             await self._db.commit()

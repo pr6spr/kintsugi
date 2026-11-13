@@ -177,7 +177,11 @@ class RevivalWatcher:
         now = now_ts if now_ts is not None else time.time()
         return min(
             self._cfg.watch_hot_max_candidates,
-            sum(1 for wc in self._ring.values() if wc.is_hot(now)),
+            sum(
+                1
+                for wc in self._ring.values()
+                if wc.is_hot(now) and not self._store.is_on_cooldown(wc.mint, now)
+            ),
         )
 
     def warm_count(self, now_ts: float | None = None) -> int:
@@ -190,14 +194,17 @@ class RevivalWatcher:
         restored.sort(key=lambda c: (1 if c.catalyst_echo else 0, c.enrolled_at), reverse=True)
         for wc in restored[: self._cfg.watch_max_candidates]:
             self._ring[wc.mint] = wc
-        if self._ring:
-            logger.info(
-                "Hydrated %d persistent watched candidate(s) from SQLite (hot=%d warm=%d)",
-                len(self._ring),
-                self.hot_count(now),
-                self.warm_count(now),
-            )
+        logger.info(
+            "Hydrated %d persistent watched candidate(s) from SQLite (hot=%d warm=%d)",
+            len(self._ring),
+            self.hot_count(now),
+            self.warm_count(now),
+        )
         return len(self._ring)
+
+    async def flush_to_store(self) -> None:
+        if self._ring:
+            await self._store.flush_watched_candidates(self._ring.values())
 
     async def verify_silence_for_snapshot(
         self,
@@ -394,14 +401,10 @@ class RevivalWatcher:
         """
         Polls Hot Tier candidates every 3s and Warm Tier candidates every 30s
         using batched 100-mint Jupiter lookups (0 Birdeye CUs).
-        Automatically promotes any waking Warm candidate back into the 3s Hot Tier.
+        Candidates remain in the DB-backed watchlist until their full 48h TTL expires.
         """
         now = now_ts if now_ts is not None else time.time()
-        expired = [
-            m
-            for m, wc in self._ring.items()
-            if wc.expires_at <= now or self._store.is_on_cooldown(m, now)
-        ]
+        expired = [m for m, wc in self._ring.items() if wc.expires_at <= now]
         for m in expired:
             self._ring.pop(m, None)
             await self._store.remove_watched_candidate(m)
@@ -409,7 +412,11 @@ class RevivalWatcher:
         if not self._ring:
             return 0
 
-        all_hot = [wc for wc in self._ring.values() if wc.is_hot(now)]
+        all_hot = [
+            wc
+            for wc in self._ring.values()
+            if wc.is_hot(now) and not self._store.is_on_cooldown(wc.mint, now)
+        ]
         if len(all_hot) > self._cfg.watch_hot_max_candidates:
             all_hot.sort(
                 key=lambda c: (1 if c.catalyst_echo else 0, c.hot_until_ts),
@@ -441,12 +448,7 @@ class RevivalWatcher:
             if snap is None:
                 continue
 
-            # Only evict early if token graduated/mooned well out of the microcap universe (>$100k)
-            if snap.mcap > self._cfg.watch_evict_mcap_usd:
-                self._ring.pop(mint, None)
-                await self._store.remove_watched_candidate(mint)
-                continue
-
+            on_cooldown = self._store.is_on_cooldown(mint, now)
             promoted = False
             # Refresh catalyst match in case slop bots reacted AFTER wakeup started or hours later!
             if not wc.catalyst_echo:
@@ -455,11 +457,17 @@ class RevivalWatcher:
                     wc.catalyst_echo = True
                     wc.matched_keyword = kw
                     wc.catalyst_mint_count = count
-                    wc.hot_until_ts = max(wc.hot_until_ts, now + self._cfg.watch_hot_window_seconds)
+                    if not on_cooldown:
+                        wc.hot_until_ts = max(wc.hot_until_ts, now + self._cfg.watch_hot_window_seconds)
                     promoted = True
 
-            # Auto-promote Warm candidate back into 3s Hot Tier on any meaningful wakeup trade!
-            if mint not in hot_set and snap.vol_5m >= 25.0:
+            # Auto-promote Warm candidate back into 3s Hot Tier on any sub-$22k wakeup trade!
+            if (
+                mint not in hot_set
+                and not on_cooldown
+                and snap.vol_5m >= 25.0
+                and snap.mcap <= self._cfg.ingest_max_market_cap_usd
+            ):
                 wc.hot_until_ts = now + self._cfg.watch_hot_window_seconds
                 promoted = True
                 logger.info(
@@ -484,7 +492,7 @@ class RevivalWatcher:
             if promoted:
                 await self._store.upsert_watched_candidate(wc)
 
-            if await self._evaluate_ignition(wc, snap, now):
+            if not on_cooldown and await self._evaluate_ignition(wc, snap, now):
                 alerts_fired += 1
 
         return alerts_fired
@@ -492,6 +500,9 @@ class RevivalWatcher:
     async def _evaluate_ignition(
         self, wc: WatchedCandidate, snap: TokenSnapshot, now_ts: float
     ) -> bool:
+        if self._store.is_on_cooldown(wc.mint, now_ts):
+            return False
+
         if snap.mcap > self._cfg.alert_max_market_cap_usd or snap.mcap < self._cfg.min_market_cap_usd:
             return False
 
@@ -531,7 +542,7 @@ class RevivalWatcher:
         if (
             needs_tape_audit
             and (self._birdeye.enabled or self._rpc.enabled)
-            and (now_ts - wc.last_tape_check_ts >= 20.0)
+            and (now_ts - wc.last_tape_check_ts >= 60.0)
         ):
             age_now = wc.current_age_minutes(now_ts)
             audit = await self.verify_silence_for_snapshot(
@@ -539,9 +550,7 @@ class RevivalWatcher:
             )
             wc.last_tape_check_ts = now_ts
             if not audit.passed:
-                self._ring.pop(wc.mint, None)
-                await self._store.remove_watched_candidate(wc.mint)
-                await self._store.record_rejected(wc.mint, audit.reason, 1200.0, now_ts)
+                # Keep candidate in the 48h watchlist (throttled for 60s) rather than deleting it!
                 return False
             wc.silence_minutes = (
                 audit.silence_minutes
@@ -572,8 +581,6 @@ class RevivalWatcher:
         if not self._store.claim_alert_slot_sync(
             wc.mint, self._cfg.alert_cooldown_seconds, now_ts
         ):
-            self._ring.pop(wc.mint, None)
-            await self._store.remove_watched_candidate(wc.mint)
             return False
 
         dispatched = await self._on_alert(wc, snap, breakdown)
@@ -589,6 +596,10 @@ class RevivalWatcher:
             cooldown_seconds=self._cfg.alert_cooldown_seconds,
             now_ts=now_ts,
         )
-        self._ring.pop(wc.mint, None)
-        await self._store.remove_watched_candidate(wc.mint)
+        # Keep in the 48h watchlist (demoted to Warm Tier while on cooldown) for any future multi-wave play
+        wc.hot_until_ts = 0.0
+        wc.entry_mcap = snap.mcap
+        wc.tape_unique_buyers = 0
+        wc.last_tape_check_ts = 0.0
+        await self._store.upsert_watched_candidate(wc)
         return True

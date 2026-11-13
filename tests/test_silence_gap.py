@@ -133,7 +133,11 @@ async def test_multi_og_disambiguation_alerts_only_bid_winner(tmp_path: Path) ->
     fired = await watcher.poll_once(now_ts=now + 3.0)
     assert fired == 1
     assert alerted == ["PebblesOG_2"]
-    assert watcher.active_count == 4  # Other 4 remain watched in case of beta runner
+    assert watcher.active_count == 5  # All 5 remain in the 48h watchlist; PebblesOG_2 is on cooldown
+
+    # Re-polling 3s later must NOT fire duplicate alert on PebblesOG_2
+    fired_again = await watcher.poll_once(now_ts=now + 6.0)
+    assert fired_again == 0
 
     await jup.close()
     await be.close()

@@ -429,9 +429,25 @@ async def test_48h_two_tier_watchlist_hot_warm_promotion_and_sqlite_persistence(
     fired = await watcher2.poll_once(now_ts=t_26h + 3.0)
     assert fired == 1
     assert alerted == [mint]
-    assert watcher2.active_count == 0
+    # Still retained in the 48h watchlist (demoted to Warm Tier while on cooldown)!
+    assert watcher2.active_count == 1
+    assert watcher2.hot_count(t_26h + 3.0) == 0
+    assert watcher2.warm_count(t_26h + 3.0) == 1
+
+    # Simulate ANOTHER restart at 30h -> still restored from SQLite!
+    await watcher2.flush_to_store()
+    await store2.close()
+
+    store3 = StateStore(db_file)
+    await store3.open()
+    watcher3 = RevivalWatcher(cfg, store3, jup, be, rpc, cat, on_alert=on_alert)
+    assert await watcher3.hydrate_from_store(now_ts=t0 + 30 * 3600.0) == 1
+
+    # Only cleared once full 48 hours have elapsed!
+    await watcher3.poll_once(now_ts=t0 + 48 * 3600.0 + 1.0)
+    assert watcher3.active_count == 0
 
     await jup.close()
     await be.close()
     await rpc.close()
-    await store2.close()
+    await store3.close()

@@ -99,6 +99,25 @@ class CatalystDetector:
         now = now_ts if now_ts is not None else time.time()
         return now < self._turbo_until_ts
 
+    async def hydrate_from_store(self, now_ts: float | None = None) -> int:
+        now = now_ts if now_ts is not None else time.time()
+        rows = await self._store.load_active_catalysts(now)
+        for kw, trig, exp, lsearch, cnt in rows:
+            self._active[kw] = ActiveCatalyst(
+                keyword=kw,
+                triggered_at=trig,
+                expires_at=exp,
+                last_search_at=lsearch,
+                mint_count_90s=cnt,
+            )
+        if self._active:
+            logger.info(
+                "Hydrated %d active catalyst(s) from SQLite: %s",
+                len(self._active),
+                list(self._active.keys()),
+            )
+        return len(self._active)
+
     def active_keywords(self, now_ts: float | None = None) -> dict[str, ActiveCatalyst]:
         now = now_ts if now_ts is not None else time.time()
         expired = [k for k, v in self._active.items() if v.expires_at <= now]
@@ -197,12 +216,20 @@ class CatalystDetector:
                 or (now - existing.last_search_at) >= self.SEARCH_COOLDOWN_SEC
             )
 
-            self._active[kw] = ActiveCatalyst(
+            cat_obj = ActiveCatalyst(
                 keyword=kw,
                 triggered_at=existing.triggered_at if existing else now,
                 expires_at=now + self._cfg.catalyst_active_ttl_seconds,
                 last_search_at=now if should_search else existing.last_search_at,
                 mint_count_90s=max(count_90s, existing.mint_count_90s if existing else 0),
+            )
+            self._active[kw] = cat_obj
+            await self._store.upsert_active_catalyst(
+                keyword=cat_obj.keyword,
+                triggered_at=cat_obj.triggered_at,
+                expires_at=cat_obj.expires_at,
+                last_search_at=cat_obj.last_search_at,
+                mint_count_90s=cat_obj.mint_count_90s,
             )
             self._turbo_until_ts = max(
                 self._turbo_until_ts, now + self._cfg.birdeye_turbo_duration_sec
