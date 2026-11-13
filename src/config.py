@@ -102,7 +102,11 @@ class ScannerConfig(BaseModel):
         if env_file is not None:
             load_dotenv(dotenv_path=env_file, override=False)
         else:
-            load_dotenv(override=False)
+            cwd_env = Path.cwd() / ".env"
+            if cwd_env.is_file():
+                load_dotenv(dotenv_path=cwd_env, override=False)
+            else:
+                load_dotenv(override=False)
 
         revival_chat = os.environ.get("REVIVAL_TELEGRAM_CHAT_ID", "").strip()
         default_chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
