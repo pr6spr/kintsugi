@@ -80,7 +80,7 @@ async def test_paperchan_scalper_compressed_skew_fires_at_4k_while_wash_chop_rej
         with +$697 net buy inflow and 13 unique human buyers after 120m silence!
     Verifies immediate alert at $4,219 while rejecting low-expansion wash trading at 61.5% skew.
     """
-    cfg = ScannerConfig(db_path=tmp_path / "paperchan.sqlite")
+    cfg = ScannerConfig(db_path=tmp_path / "paperchan.sqlite", sniper_mode=False)
     store = StateStore(cfg.db_path)
     await store.open()
 
@@ -182,7 +182,7 @@ async def test_persisted_silence_verified_never_re_fails_after_restart_nor_crowd
          earlier watchlist trades!
     """
     db_file = tmp_path / "hot_persist.sqlite"
-    cfg = ScannerConfig(db_path=db_file, watch_hot_max_candidates=50)
+    cfg = ScannerConfig(db_path=db_file, watch_hot_max_candidates=50, sniper_mode=False)
     store = StateStore(db_file)
     await store.open()
 

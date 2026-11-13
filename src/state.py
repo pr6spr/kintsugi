@@ -105,6 +105,7 @@ class StateStore:
                 inflow_pts REAL,
                 mcap_pts REAL,
                 catalyst_pts REAL,
+                community_pts REAL,
                 mcap_usd REAL NOT NULL,
                 watch_entry_mcap REAL,
                 usd_price REAL,
@@ -125,7 +126,9 @@ class StateStore:
                 matched_keyword TEXT,
                 catalyst_mint_count INTEGER NOT NULL DEFAULT 0,
                 og_rank INTEGER,
-                source_tag TEXT NOT NULL DEFAULT ''
+                source_tag TEXT NOT NULL DEFAULT '',
+                dispatched INTEGER NOT NULL DEFAULT 1,
+                suppressed_reason TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_alert_call_log_alerted_at ON alert_call_log(alerted_at);
             CREATE INDEX IF NOT EXISTS idx_alert_call_log_mint ON alert_call_log(mint);
@@ -147,6 +150,21 @@ class StateStore:
                 WHERE tape_unique_buyers > 0
                    OR (source_tag NOT LIKE 'catalyst:%' AND source_tag NOT LIKE 'runner_og:%');
                 """
+            )
+        # Idempotent schema migrations for alert_call_log columns
+        call_cols: set[str] = set()
+        async with self._db.execute("PRAGMA table_info(alert_call_log);") as cur:
+            async for row in cur:
+                call_cols.add(str(row[1]))
+        if "community_pts" not in call_cols:
+            await self._db.execute("ALTER TABLE alert_call_log ADD COLUMN community_pts REAL;")
+        if "dispatched" not in call_cols:
+            await self._db.execute(
+                "ALTER TABLE alert_call_log ADD COLUMN dispatched INTEGER NOT NULL DEFAULT 1;"
+            )
+        if "suppressed_reason" not in call_cols:
+            await self._db.execute(
+                "ALTER TABLE alert_call_log ADD COLUMN suppressed_reason TEXT NOT NULL DEFAULT '';"
             )
         # One-time idempotent backfill of pre-existing alert_locks into append-only alert_call_log
         async with self._db.execute("SELECT COUNT(*) FROM alert_call_log;") as cur:
@@ -368,11 +386,14 @@ class StateStore:
         breakdown: RevivalScoreBreakdown,
         effective_buyers_5m: int,
         now_ts: float | None = None,
-        score_version: str = "v2",
+        score_version: str = "v3",
+        dispatched: bool = True,
+        suppressed_reason: str = "",
     ) -> None:
         """
-        Appends an immutable telemetry row for every dispatched call (never overwritten or pruned),
-        preserving full sub-score components and entry market/flow covariates for ROI evaluation.
+        Appends an immutable telemetry row for dispatched Sniper calls (`dispatched=1`) AND
+        suppressed counterfactual Stage-1 wakeups (`dispatched=0`), preserving full sub-score
+        components and entry market/flow covariates for unbiased ROI evaluation.
         """
         if self._db is None:
             return
@@ -382,23 +403,25 @@ class StateStore:
             INSERT INTO alert_call_log (
                 mint, symbol, name, alerted_at, score_version,
                 total_score, conviction_label,
-                dormancy_pts, buyers_pts, skew_pts, inflow_pts, mcap_pts, catalyst_pts,
+                dormancy_pts, buyers_pts, skew_pts, inflow_pts, mcap_pts, catalyst_pts, community_pts,
                 mcap_usd, watch_entry_mcap, usd_price, liquidity_usd,
                 age_minutes, silence_minutes, effective_buyers_5m,
                 buy_vol_5m, sell_vol_5m, net_buy_5m, buy_skew_5m,
                 price_change_5m, price_change_1h,
                 holder_count, dev_balance_pct, top_holders_pct,
-                catalyst_echo, matched_keyword, catalyst_mint_count, og_rank, source_tag
+                catalyst_echo, matched_keyword, catalyst_mint_count, og_rank, source_tag,
+                dispatched, suppressed_reason
             ) VALUES (
                 ?, ?, ?, ?, ?,
                 ?, ?,
-                ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?,
                 ?, ?, ?,
                 ?, ?, ?, ?,
                 ?, ?,
                 ?, ?, ?,
-                ?, ?, ?, ?, ?
+                ?, ?, ?, ?, ?,
+                ?, ?
             )
             """,
             (
@@ -415,6 +438,7 @@ class StateStore:
                 breakdown.inflow_pts,
                 breakdown.mcap_pts,
                 breakdown.catalyst_pts,
+                breakdown.community_pts,
                 snap.mcap,
                 wc.entry_mcap,
                 snap.usd_price,
@@ -436,6 +460,8 @@ class StateStore:
                 wc.catalyst_mint_count,
                 wc.og_rank,
                 wc.source_tag,
+                1 if dispatched else 0,
+                suppressed_reason,
             ),
         )
         await self._db.commit()
@@ -666,7 +692,7 @@ class StateStore:
             """
             SELECT matched_keyword, alerted_at
             FROM alert_call_log
-            WHERE alerted_at > ? AND catalyst_echo = 1 AND matched_keyword IS NOT NULL
+            WHERE alerted_at > ? AND dispatched = 1 AND catalyst_echo = 1 AND matched_keyword IS NOT NULL
             ORDER BY alerted_at ASC
             """,
             (since_ts,),

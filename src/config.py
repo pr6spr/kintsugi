@@ -88,10 +88,30 @@ class ScannerConfig(BaseModel):
     min_net_inflow_with_catalyst_usd: float = 350.0
     min_watch_mcap_expansion: float = 1.05
     min_alert_score: float = 45.0
-    alert_cooldown_seconds: int = 3600
-    catalyst_alert_short_cooldown_sec: float = 180.0
-    catalyst_alert_window_sec: float = 900.0
-    catalyst_max_alerts_per_window: int = 2
+    alert_cooldown_seconds: int = 86400
+    catalyst_alert_short_cooldown_sec: float = 300.0
+    catalyst_alert_window_sec: float = 1800.0
+    catalyst_max_alerts_per_window: int = 1
+
+    # Sniper Quality-Over-Quantity Mode (Stage 2 live dispatch filter; suppressed Stage 1
+    # wakeups are still logged to SQLite with dispatched=0 for counterfactual ROI analysis)
+    sniper_mode: bool = True
+    sniper_max_mcap_organic_usd: float = 9500.0
+    sniper_max_mcap_catalyst_usd: float = 6500.0
+    sniper_min_buy_vol_organic_usd: float = 900.0
+    sniper_min_buy_vol_catalyst_usd: float = 550.0
+    sniper_min_net_inflow_organic_usd: float = 550.0
+    sniper_min_net_inflow_catalyst_usd: float = 375.0
+    sniper_min_buyers_organic: int = 5
+    sniper_min_buyers_catalyst: int = 4
+    sniper_min_holders_organic: int = 65
+    sniper_min_holders_catalyst: int = 10
+    sniper_max_catalyst_og_rank: int = 3
+    sniper_min_price_change_5m_pct: float = 12.0
+    sniper_max_price_change_5m_pct: float = 95.0
+    sniper_min_mcap_expansion: float = 1.12
+    sniper_confirm_hold_seconds: float = 15.0
+    sniper_min_alert_score: float = 64.0
 
     # Rate limits & Birdeye Lite CU governor (2.40M / 30d < 2.50M cap)
     jupiter_max_rps: float = 7.0
@@ -182,10 +202,27 @@ class ScannerConfig(BaseModel):
             min_net_inflow_5m_usd=_env_float("MIN_NET_INFLOW_5M_USD", 500.0),
             min_net_inflow_with_catalyst_usd=_env_float("MIN_NET_INFLOW_WITH_CATALYST_USD", 350.0),
             min_watch_mcap_expansion=_env_float("MIN_WATCH_MCAP_EXPANSION", 1.05),
-            alert_cooldown_seconds=_env_int("ALERT_COOLDOWN_SECONDS", 3600),
-            catalyst_alert_short_cooldown_sec=_env_float("CATALYST_ALERT_SHORT_COOLDOWN_SEC", 180.0),
-            catalyst_alert_window_sec=_env_float("CATALYST_ALERT_WINDOW_SEC", 900.0),
-            catalyst_max_alerts_per_window=_env_int("CATALYST_MAX_ALERTS_PER_WINDOW", 2),
+            alert_cooldown_seconds=_env_int("ALERT_COOLDOWN_SECONDS", 86400),
+            catalyst_alert_short_cooldown_sec=_env_float("CATALYST_ALERT_SHORT_COOLDOWN_SEC", 300.0),
+            catalyst_alert_window_sec=_env_float("CATALYST_ALERT_WINDOW_SEC", 1800.0),
+            catalyst_max_alerts_per_window=_env_int("CATALYST_MAX_ALERTS_PER_WINDOW", 1),
+            sniper_mode=_env_bool("SNIPER_MODE", True),
+            sniper_max_mcap_organic_usd=_env_float("SNIPER_MAX_MCAP_ORGANIC_USD", 9500.0),
+            sniper_max_mcap_catalyst_usd=_env_float("SNIPER_MAX_MCAP_CATALYST_USD", 6500.0),
+            sniper_min_buy_vol_organic_usd=_env_float("SNIPER_MIN_BUY_VOL_ORGANIC_USD", 900.0),
+            sniper_min_buy_vol_catalyst_usd=_env_float("SNIPER_MIN_BUY_VOL_CATALYST_USD", 550.0),
+            sniper_min_net_inflow_organic_usd=_env_float("SNIPER_MIN_NET_INFLOW_ORGANIC_USD", 550.0),
+            sniper_min_net_inflow_catalyst_usd=_env_float("SNIPER_MIN_NET_INFLOW_CATALYST_USD", 375.0),
+            sniper_min_buyers_organic=_env_int("SNIPER_MIN_BUYERS_ORGANIC", 5),
+            sniper_min_buyers_catalyst=_env_int("SNIPER_MIN_BUYERS_CATALYST", 4),
+            sniper_min_holders_organic=_env_int("SNIPER_MIN_HOLDERS_ORGANIC", 65),
+            sniper_min_holders_catalyst=_env_int("SNIPER_MIN_HOLDERS_CATALYST", 10),
+            sniper_max_catalyst_og_rank=_env_int("SNIPER_MAX_CATALYST_OG_RANK", 3),
+            sniper_min_price_change_5m_pct=_env_float("SNIPER_MIN_PRICE_CHANGE_5M_PCT", 12.0),
+            sniper_max_price_change_5m_pct=_env_float("SNIPER_MAX_PRICE_CHANGE_5M_PCT", 95.0),
+            sniper_min_mcap_expansion=_env_float("SNIPER_MIN_MCAP_EXPANSION", 1.12),
+            sniper_confirm_hold_seconds=_env_float("SNIPER_CONFIRM_HOLD_SECONDS", 15.0),
+            sniper_min_alert_score=_env_float("SNIPER_MIN_ALERT_SCORE", 64.0),
             birdeye_daily_cu_budget=_env_int("BIRDEYE_DAILY_CU_BUDGET", 80000),
             birdeye_screener_daily_cu=_env_int("BIRDEYE_SCREENER_DAILY_CU", 55000),
             birdeye_turbo_daily_cu=_env_int("BIRDEYE_TURBO_DAILY_CU", 10000),

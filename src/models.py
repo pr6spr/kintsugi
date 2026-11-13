@@ -103,6 +103,8 @@ class WatchedCandidate:
     peak_organic_buyers: int = 0
     silence_verified: bool = False
     last_tape_check_ts: float = 0.0
+    armed_at_ts: float = 0.0
+    armed_mcap: float = 0.0
     last_snapshot: TokenSnapshot | None = field(default=None, repr=False)
 
     def is_hot(self, now_ts: float) -> bool:

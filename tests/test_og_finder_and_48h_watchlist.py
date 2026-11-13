@@ -184,7 +184,7 @@ async def test_multi_wave_og_sakura_passes_prefilter_and_alerts_via_tape_buyers(
       - At 14:29:32, 4 buyers bid $315 (MC $2,850 -> $4,100), Jupiter `num_organic_buyers_5m=0`
         while `num_traders_5m=4`, and Birdeye tape confirms 28.3m silence + 4 unique buyers!
     """
-    cfg = ScannerConfig(db_path=tmp_path / "sakura.sqlite")
+    cfg = ScannerConfig(db_path=tmp_path / "sakura.sqlite", sniper_mode=False)
     store = StateStore(cfg.db_path)
     await store.open()
 
@@ -311,7 +311,7 @@ async def test_48h_two_tier_watchlist_hot_warm_promotion_and_sqlite_persistence(
     tmp_path: Path,
 ) -> None:
     db_file = tmp_path / "persist.sqlite"
-    cfg = ScannerConfig(db_path=db_file)
+    cfg = ScannerConfig(db_path=db_file, sniper_mode=False)
     assert cfg.watch_ttl_seconds == 48.0 * 3600.0
 
     store = StateStore(db_file)

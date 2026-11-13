@@ -204,6 +204,7 @@ class RevivalWatcher:
         self._ring: dict[str, WatchedCandidate] = {}
         self._warm_shard_last_ts: list[float] = []
         self._keyword_alert_history: dict[str, list[float]] = {}
+        self._shadow_logged_until: dict[str, float] = {}
         self._alerts_dispatched_count: int = 0
 
     @property
@@ -629,6 +630,35 @@ class RevivalWatcher:
         if self._store.is_on_cooldown(wc.mint, now_ts):
             return False
 
+        # If an armed Sniper candidate dumped >6% during its 15s hold check, immediately disarm
+        # and log counterfactual failure even if dump sells simultaneously depressed buy_skew_5m.
+        if (
+            self._cfg.sniper_mode
+            and wc.armed_at_ts > 0.0
+            and snap.mcap < wc.armed_mcap * 0.94
+        ):
+            held_ready = (now_ts - wc.armed_at_ts) >= self._cfg.sniper_confirm_hold_seconds
+            wc.armed_at_ts = 0.0
+            wc.armed_mcap = 0.0
+            if held_ready or snap.mcap < wc.entry_mcap:
+                wc.age_minutes = wc.current_age_minutes(now_ts)
+                net_b = snap.buy_vol_5m - snap.sell_vol_5m
+                eff_b = max(snap.num_organic_buyers_5m, wc.tape_unique_buyers)
+                bd = compute_revival_score(
+                    silence_minutes=wc.silence_minutes,
+                    organic_buyers_5m=eff_b,
+                    buy_skew_5m=snap.buy_skew_5m,
+                    catalyst_echo=wc.catalyst_echo,
+                    mcap_usd=snap.mcap,
+                    net_buy_5m_usd=net_b,
+                    og_rank=wc.og_rank,
+                    holder_count=snap.holder_count,
+                )
+                await self._record_shadow_suppression(
+                    wc, snap, bd, eff_b, now_ts, "failed_hold_confirmation"
+                )
+            return False
+
         if snap.mcap > self._cfg.alert_max_market_cap_usd or snap.mcap < self._cfg.min_market_cap_usd:
             return False
 
@@ -725,15 +755,26 @@ class RevivalWatcher:
             mcap_usd=snap.mcap,
             net_buy_5m_usd=net_buy_5m,
             og_rank=wc.og_rank,
+            holder_count=snap.holder_count,
         )
         if breakdown.total_score < self._cfg.min_alert_score:
             return False
 
-        # Per-keyword catalyst burst cap: avoid firing 3 alerts on the same lore keyword
-        # within 90s (e.g. 3 separate 'CTO' coins on 'cuba'), unless an exceptional sub-$5k
-        # Score >= 88 OG wakes up!
+        suppressed_reason: str | None = None
+        if self._cfg.sniper_mode:
+            suppressed_reason = self._evaluate_sniper_gates(
+                wc=wc,
+                snap=snap,
+                breakdown=breakdown,
+                net_buy_5m=net_buy_5m,
+                effective_buyers=effective_buyers,
+                expansion=expansion,
+            )
+
+        # Per-keyword catalyst burst cap: max 1 OG call per keyword per 30m window
+        # unless an ultra-rare Score >= 88 OG wakes at <= $5k MCap.
         kw_key = (wc.matched_keyword or "").strip().lower() if wc.catalyst_echo else ""
-        if kw_key:
+        if suppressed_reason is None and kw_key:
             win_cutoff = now_ts - self._cfg.catalyst_alert_window_sec
             recent_kw_ts = [
                 t for t in self._keyword_alert_history.get(kw_key, []) if t > win_cutoff
@@ -742,12 +783,59 @@ class RevivalWatcher:
             is_exceptional_og = breakdown.total_score >= 88.0 and snap.mcap <= 5000.0
             if not is_exceptional_og:
                 if len(recent_kw_ts) >= self._cfg.catalyst_max_alerts_per_window:
-                    return False
-                if (
+                    suppressed_reason = "catalyst_keyword_cap"
+                elif (
                     recent_kw_ts
                     and (now_ts - recent_kw_ts[-1]) < self._cfg.catalyst_alert_short_cooldown_sec
                 ):
-                    return False
+                    suppressed_reason = "catalyst_keyword_cooldown"
+
+        if suppressed_reason is not None:
+            if wc.armed_at_ts > 0.0 and suppressed_reason in (
+                "parabolic_blowoff_5m",
+                "insufficient_net_inflow",
+                "underwater_dead_cat",
+                "mcap_above_sniper_cap",
+            ):
+                wc.armed_at_ts = 0.0
+                wc.armed_mcap = 0.0
+            await self._record_shadow_suppression(
+                wc, snap, breakdown, effective_buyers, now_ts, suppressed_reason
+            )
+            return False
+
+        # Two-Poll Follow-Through Confirmation: filters 10s sniper pump-and-dumps by requiring
+        # candidate to hold >=94% of armed MCap across >=15s in the 3s Hot Tier before alerting.
+        if self._cfg.sniper_mode and self._cfg.sniper_confirm_hold_seconds > 0.0:
+            if wc.armed_at_ts <= 0.0 or (now_ts - wc.armed_at_ts) > 180.0:
+                wc.armed_at_ts = now_ts
+                wc.armed_mcap = snap.mcap
+                wc.hot_until_ts = max(wc.hot_until_ts, now_ts + 300.0)
+                await self._store.upsert_watched_candidate(wc)
+                logger.info(
+                    "ARMED SNIPER %s (%s) | mc=$%.0f | score=%.1f | holding %.0fs to confirm follow-through",
+                    wc.symbol,
+                    wc.mint[:8],
+                    snap.mcap,
+                    breakdown.total_score,
+                    self._cfg.sniper_confirm_hold_seconds,
+                )
+                return False
+
+            held_sec = now_ts - wc.armed_at_ts
+            if held_sec < self._cfg.sniper_confirm_hold_seconds:
+                if snap.mcap < wc.armed_mcap * 0.88:
+                    wc.armed_at_ts = 0.0
+                    wc.armed_mcap = 0.0
+                return False
+
+            if snap.mcap < wc.armed_mcap * 0.94:
+                wc.armed_at_ts = 0.0
+                wc.armed_mcap = 0.0
+                await self._record_shadow_suppression(
+                    wc, snap, breakdown, effective_buyers, now_ts, "failed_hold_confirmation"
+                )
+                return False
 
         # CRITICAL: Synchronous atomic lock BEFORE awaiting network I/O
         if not self._store.claim_alert_slot_sync(
@@ -783,14 +871,118 @@ class RevivalWatcher:
             breakdown=breakdown,
             effective_buyers_5m=effective_buyers,
             now_ts=now_ts,
-            score_version="v2",
+            score_version="v3" if self._cfg.sniper_mode else "v2",
+            dispatched=True,
+            suppressed_reason="",
         )
-        # Keep in the 48h watchlist (demoted to Warm Tier while on cooldown); require fresh
-        # silence verification if a second multi-wave revival occurs after cooldown expires.
+        # Keep in the 48h watchlist (demoted to Warm Tier while on 24h cooldown)
         wc.hot_until_ts = 0.0
         wc.entry_mcap = snap.mcap
         wc.tape_unique_buyers = 0
         wc.silence_verified = False
         wc.last_tape_check_ts = 0.0
+        wc.armed_at_ts = 0.0
+        wc.armed_mcap = 0.0
         await self._store.upsert_watched_candidate(wc)
         return True
+
+    def _evaluate_sniper_gates(
+        self,
+        wc: WatchedCandidate,
+        snap: TokenSnapshot,
+        breakdown: RevivalScoreBreakdown,
+        net_buy_5m: float,
+        effective_buyers: int,
+        expansion: float,
+    ) -> str | None:
+        max_mc = (
+            self._cfg.sniper_max_mcap_catalyst_usd
+            if wc.catalyst_echo
+            else self._cfg.sniper_max_mcap_organic_usd
+        )
+        if snap.mcap > max_mc:
+            return "mcap_above_sniper_cap"
+
+        if snap.mcap < wc.entry_mcap * 0.92:
+            return "underwater_dead_cat"
+
+        if snap.price_change_5m > self._cfg.sniper_max_price_change_5m_pct:
+            return "parabolic_blowoff_5m"
+
+        if (
+            snap.price_change_5m < self._cfg.sniper_min_price_change_5m_pct
+            and expansion < self._cfg.sniper_min_mcap_expansion
+        ):
+            return "weak_5m_impulse"
+
+        req_buy = (
+            self._cfg.sniper_min_buy_vol_catalyst_usd
+            if wc.catalyst_echo
+            else self._cfg.sniper_min_buy_vol_organic_usd
+        )
+        if snap.buy_vol_5m < req_buy:
+            return "insufficient_buy_vol"
+
+        req_inflow = (
+            self._cfg.sniper_min_net_inflow_catalyst_usd
+            if wc.catalyst_echo
+            else self._cfg.sniper_min_net_inflow_organic_usd
+        )
+        if net_buy_5m < req_inflow:
+            return "insufficient_net_inflow"
+
+        req_buyers = (
+            self._cfg.sniper_min_buyers_catalyst
+            if wc.catalyst_echo
+            else self._cfg.sniper_min_buyers_organic
+        )
+        if effective_buyers < req_buyers:
+            return "insufficient_buyers"
+
+        req_holders = (
+            self._cfg.sniper_min_holders_catalyst
+            if wc.catalyst_echo
+            else self._cfg.sniper_min_holders_organic
+        )
+        if snap.holder_count < req_holders:
+            return "low_holder_breadth"
+
+        max_og = self._cfg.sniper_max_catalyst_og_rank
+        if wc.catalyst_echo and max_og > 0:
+            if wc.og_rank is not None and wc.og_rank > max_og:
+                return "og_rank_too_deep"
+            if wc.og_rank is None and wc.age_minutes < 14.0 * 1440.0:
+                return "unranked_catalyst_not_ancient"
+
+        if breakdown.total_score < self._cfg.sniper_min_alert_score:
+            return "score_below_sniper_min"
+
+        return None
+
+    async def _record_shadow_suppression(
+        self,
+        wc: WatchedCandidate,
+        snap: TokenSnapshot,
+        breakdown: RevivalScoreBreakdown,
+        effective_buyers: int,
+        now_ts: float,
+        reason: str,
+    ) -> None:
+        exp = self._shadow_logged_until.get(wc.mint, 0.0)
+        if now_ts < exp:
+            return
+        if len(self._shadow_logged_until) > 4000:
+            self._shadow_logged_until = {
+                m: t for m, t in self._shadow_logged_until.items() if t > now_ts
+            }
+        self._shadow_logged_until[wc.mint] = now_ts + 21600.0
+        await self._store.record_alert_call(
+            wc=wc,
+            snap=snap,
+            breakdown=breakdown,
+            effective_buyers_5m=effective_buyers,
+            now_ts=now_ts,
+            score_version="v3",
+            dispatched=False,
+            suppressed_reason=reason,
+        )
