@@ -107,6 +107,13 @@ class ScannerConfig(BaseModel):
     sniper_min_holders_organic: int = 65
     sniper_min_holders_catalyst: int = 10
     sniper_max_catalyst_og_rank: int = 3
+    sniper_max_enrolled_ogs_per_keyword: int = 3
+    sniper_min_canonical_og_holders: int = 12
+    sniper_min_og_volume_dominance: float = 0.65
+    sniper_max_solo_dev_mints: int = 50
+    sniper_max_relayer_dev_mints: int = 10000
+    sniper_min_relayer_grad_rate: float = 0.025
+    sniper_max_txs_per_trader_5m: float = 5.5
     sniper_min_price_change_5m_pct: float = 12.0
     sniper_max_price_change_5m_pct: float = 95.0
     sniper_min_mcap_expansion: float = 1.12
@@ -218,6 +225,13 @@ class ScannerConfig(BaseModel):
             sniper_min_holders_organic=_env_int("SNIPER_MIN_HOLDERS_ORGANIC", 65),
             sniper_min_holders_catalyst=_env_int("SNIPER_MIN_HOLDERS_CATALYST", 10),
             sniper_max_catalyst_og_rank=_env_int("SNIPER_MAX_CATALYST_OG_RANK", 3),
+            sniper_max_enrolled_ogs_per_keyword=_env_int("SNIPER_MAX_ENROLLED_OGS_PER_KEYWORD", 3),
+            sniper_min_canonical_og_holders=_env_int("SNIPER_MIN_CANONICAL_OG_HOLDERS", 12),
+            sniper_min_og_volume_dominance=_env_float("SNIPER_MIN_OG_VOLUME_DOMINANCE", 0.65),
+            sniper_max_solo_dev_mints=_env_int("SNIPER_MAX_SOLO_DEV_MINTS", 50),
+            sniper_max_relayer_dev_mints=_env_int("SNIPER_MAX_RELAYER_DEV_MINTS", 10000),
+            sniper_min_relayer_grad_rate=_env_float("SNIPER_MIN_RELAYER_GRAD_RATE", 0.025),
+            sniper_max_txs_per_trader_5m=_env_float("SNIPER_MAX_TXS_PER_TRADER_5M", 5.5),
             sniper_min_price_change_5m_pct=_env_float("SNIPER_MIN_PRICE_CHANGE_5M_PCT", 12.0),
             sniper_max_price_change_5m_pct=_env_float("SNIPER_MAX_PRICE_CHANGE_5M_PCT", 95.0),
             sniper_min_mcap_expansion=_env_float("SNIPER_MIN_MCAP_EXPANSION", 1.12),

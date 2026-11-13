@@ -116,6 +116,8 @@ def parse_jupiter_token(item: dict[str, Any]) -> TokenSnapshot | None:
         freeze_authority_disabled=True if freeze_auth_disabled is None else bool(freeze_auth_disabled),
         top_holders_pct=_f(audit, "topHoldersPercentage"),
         dev_balance_pct=_f(audit, "devBalancePercentage"),
+        dev_mints=_i(audit, "devMints"),
+        dev_migrations=_i(audit, "devMigrations"),
     )
 
 

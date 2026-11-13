@@ -7,13 +7,15 @@ import pytest
 from src.catalyst_detector import CatalystDetector
 from src.clients.birdeye import BirdeyeClient
 from src.clients.jupiter import JupiterClient
+from src.clients.og_finder import OgFinder
 from src.clients.rpc_fallback import SolanaRpcFallback
 from src.config import ScannerConfig
-from src.models import TokenSnapshot, WatchedCandidate
+from src.discovery import DiscoveryEngine
+from src.models import SwapEvent, TokenSnapshot, WatchedCandidate
 from src.rate_limit import AsyncRateGate, BirdeyeCuGovernor
 from src.scoring.revival_score import RevivalScoreBreakdown
 from src.state import StateStore
-from src.watcher import RevivalWatcher
+from src.watcher import RevivalWatcher, _net_accumulating_buyers
 
 
 @pytest.mark.asyncio
@@ -279,6 +281,254 @@ async def test_sniper_mode_filters_noise_logs_shadow_counterfactuals_and_confirm
     assert shadow_reasons["DeepOgMint"] == "og_rank_too_deep"
     assert shadow_reasons["SpoofBundleMint"] == "failed_hold_confirmation"
 
+    await jup.close()
+    await be.close()
+    await rpc.close()
+    await store.close()
+
+
+@pytest.mark.asyncio
+async def test_canonical_og_dominance_and_wash_bot_deployer_guards(
+    tmp_path: Path,
+) -> None:
+    # 0) Swap-tape ping-pong ring: 4 wallets buying $90 & selling $90 in the same window -> 0 net buyers!
+    ping_pong = [
+        SwapEvent("b1", 100.0, 90.0, "buy", "BotA"),
+        SwapEvent("s1", 102.0, 90.0, "sell", "BotA"),
+        SwapEvent("b2", 103.0, 90.0, "buy", "BotB"),
+        SwapEvent("s2", 104.0, 90.0, "sell", "BotB"),
+        SwapEvent("b3", 105.0, 120.0, "buy", "RealHolder"),
+    ]
+    assert _net_accumulating_buyers(ping_pong, min_usd=5.0) == {"RealHolder"}
+
+    db_file = tmp_path / "canonical_dom.sqlite"
+    cfg = ScannerConfig(db_path=db_file)
+    store = StateStore(db_file)
+    await store.open()
+
+    gate = AsyncRateGate(4, 20.0)
+    jup = JupiterClient(SecretStr(""), gate)
+    be = BirdeyeClient(SecretStr(""), gate, BirdeyeCuGovernor(store))
+    rpc = SolanaRpcFallback(SecretStr(""), gate)
+    cat = CatalystDetector(cfg, store)
+
+    dispatched: list[str] = []
+
+    async def on_alert(
+        wc: WatchedCandidate, _s: TokenSnapshot, _b: RevivalScoreBreakdown
+    ) -> bool:
+        dispatched.append(wc.mint)
+        return True
+
+    watcher = RevivalWatcher(cfg, store, jup, be, rpc, cat, on_alert=on_alert)
+    t0 = 1_800_200_000.0
+
+    # 1) Canonical OG Ranking + Top-3 Enrollment Cap:
+    #    TestMint0 deployed 1h earlier with ONLY 3 holders (aborted test deploy),
+    #    while CanonicalOg_1..5 have 30..180 real holders!
+    chain_ogs = [
+        TokenSnapshot(
+            mint="Dead3HolderTestMint",
+            symbol="KITSUNE",
+            name="Kitsune Test",
+            mcap=2200.0,
+            liquidity=2100.0,
+            usd_price=0.0000022,
+            created_at_ts=t0 - 15 * 86400.0 - 3600.0,
+            launchpad="pump.fun",
+            holder_count=3,
+        )
+    ] + [
+        TokenSnapshot(
+            mint=f"CanonicalOg_{i}",
+            symbol="KITSUNE",
+            name=f"Kitsune {i}",
+            mcap=2600.0 + i * 100.0,
+            liquidity=2800.0,
+            usd_price=0.0000026,
+            created_at_ts=t0 - (15 - i) * 86400.0,
+            launchpad="pump.fun",
+            holder_count=150 - i * 15,
+        )
+        for i in range(1, 6)
+    ]
+
+    og_finder = OgFinder(jupiter=jup, store=store)
+
+    async def fake_dex(_kw: str) -> list:
+        return []
+
+    async def fake_gecko(_kw: str) -> list:
+        return []
+
+    async def fake_jup_search(_kw: str) -> list[TokenSnapshot]:
+        return chain_ogs
+
+    og_finder._fetch_dexscreener = fake_dex  # type: ignore[method-assign]
+    og_finder._fetch_geckoterminal = fake_gecko  # type: ignore[method-assign]
+    jup.search_keyword = fake_jup_search  # type: ignore[method-assign]
+
+    ranked = await og_finder.find_ogs("kitsune", now_ts=t0, min_canonical_holders=12)
+    # 3-holder test mint stripped! CanonicalOg_1 is crowned OG #1!
+    assert [c.snapshot.mint for c in ranked] == [
+        "CanonicalOg_1",
+        "CanonicalOg_2",
+        "CanonicalOg_3",
+        "CanonicalOg_4",
+        "CanonicalOg_5",
+    ]
+    assert ranked[0].og_rank == 1
+
+    disc = DiscoveryEngine(cfg, store, jup, be, cat, watcher, og_finder=og_finder)
+    enrolled_n = await disc.handle_proactive_keyword_burst(
+        "kitsune", burst_count=5, now_ts=t0
+    )
+    # Strictly capped to Top 3 Canonical OGs!
+    assert enrolled_n == 3
+    assert watcher.active_count == 3
+
+    # 2) Cross-OG Volume Dominance (>=65% required):
+    #    CanonicalOg_1 ($700 buy vol = 53.8%) vs CanonicalOg_2 ($600 buy vol = 46.2%) -> BOTH blocked!
+    split_1 = TokenSnapshot(
+        mint="CanonicalOg_1",
+        symbol="KITSUNE",
+        name="Kitsune 1",
+        mcap=4200.0,
+        liquidity=3800.0,
+        usd_price=0.0000042,
+        created_at_ts=t0 - 14 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=135,
+        vol_5m=780.0,
+        buy_vol_5m=700.0,
+        sell_vol_5m=80.0,
+        num_organic_buyers_5m=6,
+        price_change_5m=42.0,
+    )
+    split_2 = TokenSnapshot(
+        mint="CanonicalOg_2",
+        symbol="KITSUNE",
+        name="Kitsune 2",
+        mcap=4100.0,
+        liquidity=3700.0,
+        usd_price=0.0000041,
+        created_at_ts=t0 - 13 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=120,
+        vol_5m=680.0,
+        buy_vol_5m=600.0,
+        sell_vol_5m=80.0,
+        num_organic_buyers_5m=6,
+        price_change_5m=38.0,
+    )
+
+    current_map: dict[str, TokenSnapshot] = {
+        "CanonicalOg_1": split_1,
+        "CanonicalOg_2": split_2,
+    }
+
+    async def fake_by_mints(_m: list[str]) -> dict[str, TokenSnapshot]:
+        return current_map
+
+    jup.get_by_mints = fake_by_mints  # type: ignore[method-assign]
+    await watcher.poll_once(now_ts=t0 + 6.0)
+    await watcher.poll_once(now_ts=t0 + 24.0)
+    assert dispatched == []  # Split 54%/46% -> neither OG crowned!
+
+    # Now trenches crown CanonicalOg_1 ($1,500 buy vol vs $300 = 83.3% >= 65%) -> arms & fires after 15s!
+    crowned_1 = TokenSnapshot(
+        mint="CanonicalOg_1",
+        symbol="KITSUNE",
+        name="Kitsune 1",
+        mcap=4900.0,
+        liquidity=4300.0,
+        usd_price=0.0000049,
+        created_at_ts=t0 - 14 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=142,
+        vol_5m=1650.0,
+        buy_vol_5m=1500.0,
+        sell_vol_5m=150.0,
+        num_organic_buyers_5m=8,
+        price_change_5m=62.0,
+    )
+    faded_2 = TokenSnapshot(
+        mint="CanonicalOg_2",
+        symbol="KITSUNE",
+        name="Kitsune 2",
+        mcap=3400.0,
+        liquidity=3200.0,
+        usd_price=0.0000034,
+        created_at_ts=t0 - 13 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=118,
+        vol_5m=380.0,
+        buy_vol_5m=300.0,
+        sell_vol_5m=80.0,
+        num_organic_buyers_5m=3,
+        price_change_5m=12.0,
+    )
+    current_map = {"CanonicalOg_1": crowned_1, "CanonicalOg_2": faded_2}
+    await watcher.poll_once(now_ts=t0 + 30.0)  # Arms CanonicalOg_1
+    assert dispatched == []
+    await watcher.poll_once(now_ts=t0 + 46.0)  # Confirms 16s hold -> dispatches!
+    assert dispatched == ["CanonicalOg_1"]
+
+    # 3) Bot Deployer Factory (devMints=31,344, devMig=260) & Wash-Bot Churn -> MUST suppress!
+    bot_farm = TokenSnapshot(
+        mint="SerialBotFactoryMint",
+        symbol="LEAP",
+        name="Bot Factory",
+        mcap=5200.0,
+        liquidity=4100.0,
+        usd_price=0.0000052,
+        created_at_ts=t0 - 4 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=110,
+        vol_5m=1600.0,
+        buy_vol_5m=1300.0,
+        sell_vol_5m=300.0,
+        num_organic_buyers_5m=7,
+        price_change_5m=44.0,
+        dev_mints=31344,
+        dev_migrations=260,
+    )
+    wash_loop = TokenSnapshot(
+        mint="WashChurnMint",
+        symbol="WASHBOT",
+        name="Wash Loop",
+        mcap=5400.0,
+        liquidity=4200.0,
+        usd_price=0.0000054,
+        created_at_ts=t0 - 5 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=125,
+        vol_5m=1800.0,
+        buy_vol_5m=1450.0,
+        sell_vol_5m=350.0,
+        num_buys_5m=24,
+        num_sells_5m=16,
+        num_traders_5m=4,  # 40 swaps across 4 wallets = 10.0 txs/trader (> 5.5 wash cap!)
+        num_organic_buyers_5m=6,
+        price_change_5m=39.0,
+        dev_mints=2,
+    )
+    await watcher.enroll_candidate(bot_farm, age_minutes=5760.0, now_ts=t0 + 50.0)
+    await watcher.enroll_candidate(wash_loop, age_minutes=7200.0, now_ts=t0 + 51.0)
+    assert dispatched == ["CanonicalOg_1"]
+
+    assert store._db is not None
+    async with store._db.execute(
+        "SELECT mint, suppressed_reason FROM alert_call_log WHERE dispatched = 0"
+    ) as cur:
+        sup_map = {r[0]: r[1] for r in await cur.fetchall()}
+
+    assert sup_map["CanonicalOg_2"] == "og_volume_split"
+    assert sup_map["SerialBotFactoryMint"] == "bot_deployer_farm"
+    assert sup_map["WashChurnMint"] == "wash_bot_volume"
+
+    await disc.close()
+    await og_finder.close()
     await jup.close()
     await be.close()
     await rpc.close()

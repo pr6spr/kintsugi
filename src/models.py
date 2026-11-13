@@ -36,6 +36,8 @@ class TokenSnapshot:
     freeze_authority_disabled: bool = True
     top_holders_pct: float = 0.0
     dev_balance_pct: float = 0.0
+    dev_mints: int = 0
+    dev_migrations: int = 0
 
     @property
     def buy_skew_5m(self) -> float:

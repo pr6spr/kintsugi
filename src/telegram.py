@@ -91,6 +91,7 @@ def build_alert_html(
         (
             f"<b>Audit:</b> Dev {snap.dev_balance_pct:.1f}% | "
             f"TopHolders {snap.top_holders_pct:.1f}% | Holders {snap.holder_count}"
+            + (f" | DevMints {snap.dev_mints}" if snap.dev_mints > 0 else "")
         ),
     ]
 

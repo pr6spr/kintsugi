@@ -98,7 +98,13 @@ async def test_paperchan_scalper_compressed_skew_fires_at_4k_while_wash_chop_rej
         # 30 rapid swaps saturating 1 Birdeye page (<180s apart) with 13 distinct buyers
         return (
             [
-                SwapEvent(f"tx{i}", now - i * 4.0, 65.0, "buy" if i % 2 == 0 else "sell", f"W{i % 13}")
+                SwapEvent(
+                    f"tx{i}",
+                    now - i * 4.0,
+                    65.0,
+                    "buy" if i % 2 == 0 else "sell",
+                    f"Buyer{i % 13}" if i % 2 == 0 else f"Scalper{i % 3}",
+                )
                 for i in range(30)
             ],
             True,

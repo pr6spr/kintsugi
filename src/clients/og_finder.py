@@ -141,7 +141,10 @@ class OgFinder:
             await self._http.aclose()
 
     async def find_ogs(
-        self, keyword: str, now_ts: float | None = None
+        self,
+        keyword: str,
+        now_ts: float | None = None,
+        min_canonical_holders: int = 0,
     ) -> list[OgCandidate]:
         kw = keyword.strip()
         if not kw:
@@ -232,9 +235,28 @@ class OgFinder:
             srcs = tuple(sorted(hint.sources | {"jupiter"}))
             valid_matches.append((snap, is_exact, srcs))
 
-        # Sort strictly oldest-first (matching `oldest.py` canonical OG ordering)
+        # Canonical OG Filtering: strip dead <12-holder aborted test deploys (e.g. 3-holder test mints)
+        # whenever genuine >=12-holder OGs exist, so the real community OG claims OG #1!
+        if min_canonical_holders > 0 and valid_matches:
+            canonical_matches = [
+                item
+                for item in valid_matches
+                if item[0].holder_count == 0
+                or item[0].holder_count >= min_canonical_holders
+                or (item[0].age_minutes(now) or 0.0) >= 90.0 * 1440.0
+            ]
+            if canonical_matches:
+                valid_matches = canonical_matches
+
+        # Sort oldest-first across 30-minute launch buckets; within the same 30m launch window,
+        # prefer exact identity match and higher sticky holder count over aborted test deploys.
         valid_matches.sort(
             key=lambda item: (
+                int((item[0].created_at_ts or float("inf")) // 1800.0)
+                if item[0].created_at_ts is not None
+                else 10**12,
+                0 if item[1] else 1,
+                -item[0].holder_count,
                 item[0].created_at_ts if item[0].created_at_ts is not None else float("inf"),
                 item[0].mint,
             )

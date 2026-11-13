@@ -75,16 +75,29 @@ class DiscoveryEngine:
         keyword: str,
         burst_count: int,
         source_prefix: str = "catalyst",
+        now_ts: float | None = None,
     ) -> int:
         """
         Proactively searches DexScreener + Jupiter + GeckoTerminal via `OgFinder` for ALL
         existing >=90m tokens matching `keyword`, ranked oldest-first (`og_rank = 1..N`),
         enrolling every valid sub-$22k dormant/waking OG into the 48h watchlist.
         """
-        now = time.time()
-        og_candidates = await self._og_finder.find_ogs(keyword, now_ts=now)
+        now = now_ts if now_ts is not None else time.time()
+        min_holders = (
+            self._cfg.sniper_min_canonical_og_holders if self._cfg.sniper_mode else 0
+        )
+        max_enroll = (
+            self._cfg.sniper_max_enrolled_ogs_per_keyword
+            if self._cfg.sniper_mode and self._cfg.sniper_max_enrolled_ogs_per_keyword > 0
+            else 10_000
+        )
+        og_candidates = await self._og_finder.find_ogs(
+            keyword, now_ts=now, min_canonical_holders=min_holders
+        )
         enrolled = 0
         for cand in og_candidates:
+            if enrolled >= max_enroll:
+                break
             snap = cand.snapshot
             if self._store.should_skip_fast(snap.mint, now):
                 continue
@@ -233,7 +246,7 @@ class DiscoveryEngine:
             }
 
         for snap in snaps:
-            if snap.mcap < 100_000.0 or snap.vol_5m < 25_000.0 or snap.price_change_5m < 25.0:
+            if snap.mcap < 45_000.0 or snap.vol_5m < 10_000.0 or snap.price_change_5m < 25.0:
                 continue
             sym_kws = extract_keywords(snap.symbol, "")
             if not sym_kws:

@@ -122,6 +122,7 @@ class StateStore:
                 holder_count INTEGER,
                 dev_balance_pct REAL,
                 top_holders_pct REAL,
+                dev_mints INTEGER,
                 catalyst_echo INTEGER NOT NULL DEFAULT 0,
                 matched_keyword TEXT,
                 catalyst_mint_count INTEGER NOT NULL DEFAULT 0,
@@ -165,6 +166,10 @@ class StateStore:
         if "suppressed_reason" not in call_cols:
             await self._db.execute(
                 "ALTER TABLE alert_call_log ADD COLUMN suppressed_reason TEXT NOT NULL DEFAULT '';"
+            )
+        if "dev_mints" not in call_cols:
+            await self._db.execute(
+                "ALTER TABLE alert_call_log ADD COLUMN dev_mints INTEGER;"
             )
         # One-time idempotent backfill of pre-existing alert_locks into append-only alert_call_log
         async with self._db.execute("SELECT COUNT(*) FROM alert_call_log;") as cur:
@@ -408,7 +413,7 @@ class StateStore:
                 age_minutes, silence_minutes, effective_buyers_5m,
                 buy_vol_5m, sell_vol_5m, net_buy_5m, buy_skew_5m,
                 price_change_5m, price_change_1h,
-                holder_count, dev_balance_pct, top_holders_pct,
+                holder_count, dev_balance_pct, top_holders_pct, dev_mints,
                 catalyst_echo, matched_keyword, catalyst_mint_count, og_rank, source_tag,
                 dispatched, suppressed_reason
             ) VALUES (
@@ -419,7 +424,7 @@ class StateStore:
                 ?, ?, ?,
                 ?, ?, ?, ?,
                 ?, ?,
-                ?, ?, ?,
+                ?, ?, ?, ?,
                 ?, ?, ?, ?, ?,
                 ?, ?
             )
@@ -455,6 +460,7 @@ class StateStore:
                 snap.holder_count,
                 snap.dev_balance_pct,
                 snap.top_holders_pct,
+                snap.dev_mints,
                 1 if wc.catalyst_echo else 0,
                 wc.matched_keyword,
                 wc.catalyst_mint_count,

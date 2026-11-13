@@ -31,6 +31,24 @@ def _required_silence_minutes(
     return cfg.older_min_silence_minutes
 
 
+def _net_accumulating_buyers(swaps: list[SwapEvent], min_usd: float) -> set[str]:
+    """
+    Counts unique wallets with net positive USD accumulation >= min_usd,
+    excluding ping-pong wash wallets and 1:1 round-trip scalpers that bought and dumped.
+    """
+    net_by_owner: dict[str, float] = {}
+    bought_owners: set[str] = set()
+    for s in swaps:
+        if not s.owner:
+            continue
+        if s.side == "buy" and s.volume_usd >= min_usd:
+            bought_owners.add(s.owner)
+            net_by_owner[s.owner] = net_by_owner.get(s.owner, 0.0) + s.volume_usd
+        elif s.side == "sell":
+            net_by_owner[s.owner] = net_by_owner.get(s.owner, 0.0) - s.volume_usd
+    return {w for w in bought_owners if net_by_owner.get(w, 0.0) >= min_usd}
+
+
 def analyze_silence_gap(
     swaps: list[SwapEvent],
     token_created_at_ts: float | None,
@@ -107,9 +125,7 @@ def analyze_silence_gap(
             break
 
     cluster_start_ts = cluster[-1].timestamp
-    buyers = {
-        s.owner for s in cluster if s.side == "buy" and s.owner
-    }
+    buyers = _net_accumulating_buyers(cluster, cfg.min_meaningful_swap_usd)
     buy_usd = sum(s.volume_usd for s in cluster if s.side == "buy")
 
     if prior_swap is not None:
@@ -153,7 +169,7 @@ def analyze_silence_gap(
                 pre_scout_silence = 0.0
             if pre_scout_silence >= required_min:
                 silence_min = pre_scout_silence
-                buyers |= {s.owner for s in scout_cluster if s.side == "buy" and s.owner}
+                buyers |= _net_accumulating_buyers(scout_cluster, cfg.min_meaningful_swap_usd)
                 buy_usd += sum(s.volume_usd for s in scout_cluster if s.side == "buy")
 
     if silence_min < required_min:
@@ -234,8 +250,13 @@ class RevivalWatcher:
         now = now_ts if now_ts is not None else time.time()
         restored = await self._store.load_watched_candidates(now)
         restored.sort(key=lambda c: (1 if c.catalyst_echo else 0, c.enrolled_at), reverse=True)
-        for wc in restored[: self._cfg.watch_max_candidates]:
-            self._ring[wc.mint] = wc
+        max_og = self._cfg.sniper_max_catalyst_og_rank if self._cfg.sniper_mode else 0
+        for wc in restored:
+            if max_og > 0 and wc.catalyst_echo and wc.og_rank is not None and wc.og_rank > max_og:
+                await self._store.remove_watched_candidate(wc.mint)
+                continue
+            if len(self._ring) < self._cfg.watch_max_candidates:
+                self._ring[wc.mint] = wc
         self._keyword_alert_history = await self._store.load_recent_catalyst_alert_times(
             now - self._cfg.catalyst_alert_window_sec
         )
@@ -338,14 +359,8 @@ class RevivalWatcher:
             return 0, False
 
         cutoff = now_ts - window_seconds
-        buyers = {
-            s.owner
-            for s in swaps
-            if s.side == "buy"
-            and s.owner
-            and s.volume_usd >= self._cfg.min_meaningful_swap_usd
-            and s.timestamp >= cutoff
-        }
+        recent_swaps = [s for s in swaps if s.timestamp >= cutoff]
+        buyers = _net_accumulating_buyers(recent_swaps, self._cfg.min_meaningful_swap_usd)
         return len(buyers), True
 
     async def enroll_candidate(
@@ -947,12 +962,71 @@ class RevivalWatcher:
         if snap.holder_count < req_holders:
             return "low_holder_breadth"
 
+        # Serial Bot-Deployer Factory Guard (Jupiter audit.devMints / devMigrations):
+        # Blocks industrial rug-factories (e.g. 500..180,000 mints with <2.5% graduation rate)
+        # while preserving solo devs (<=50 mints), legitimate launch relayers (>=2.5% grad rate),
+        # and >=30d established community CTOs (>=150 holders).
+        if snap.dev_mints > self._cfg.sniper_max_solo_dev_mints:
+            is_established_cto = wc.age_minutes >= 30.0 * 1440.0 and snap.holder_count >= 150
+            grad_rate = snap.dev_migrations / max(1, snap.dev_mints)
+            is_legit_relayer = (
+                snap.dev_mints <= self._cfg.sniper_max_relayer_dev_mints
+                and grad_rate >= self._cfg.sniper_min_relayer_grad_rate
+            )
+            if not (is_established_cto or is_legit_relayer):
+                return "bot_deployer_farm"
+
+        # Wash-Bot Churn & Sybil Volume Guard (Jupiter stats5m):
+        total_txs_5m = snap.num_buys_5m + snap.num_sells_5m
+        if (
+            total_txs_5m >= 12
+            and snap.num_traders_5m > 0
+            and (total_txs_5m / snap.num_traders_5m) > self._cfg.sniper_max_txs_per_trader_5m
+        ):
+            return "wash_bot_volume"
+        if snap.num_traders_5m >= 6 and 0 < snap.num_net_buyers_5m < 2:
+            return "wash_bot_volume"
+        if (
+            snap.buy_organic_vol_5m > 0.0
+            and snap.num_organic_buyers_5m == 0
+            and snap.num_buys_5m >= 10
+            and (snap.buy_organic_vol_5m / max(1.0, snap.buy_vol_5m)) < 0.20
+        ):
+            return "wash_bot_volume"
+
         max_og = self._cfg.sniper_max_catalyst_og_rank
         if wc.catalyst_echo and max_og > 0:
             if wc.og_rank is not None and wc.og_rank > max_og:
                 return "og_rank_too_deep"
             if wc.og_rank is None and wc.age_minutes < 14.0 * 1440.0:
                 return "unranked_catalyst_not_ancient"
+
+        # Cross-OG Volume Dominance (>=65% share across all watched sub-$22k OGs for this keyword):
+        # If volume splits 40%/35%/25% across rival OGs, trenches haven't crowned a single winner.
+        if (
+            wc.catalyst_echo
+            and wc.matched_keyword
+            and self._cfg.sniper_min_og_volume_dominance > 0.0
+        ):
+            kw_low = wc.matched_keyword.strip().lower()
+            rival_buy_vol = 0.0
+            for other in self._ring.values():
+                if (
+                    other.mint != wc.mint
+                    and other.catalyst_echo
+                    and (other.matched_keyword or "").strip().lower() == kw_low
+                    and other.last_snapshot is not None
+                    and other.last_snapshot.mcap <= self._cfg.ingest_max_market_cap_usd
+                ):
+                    rival_buy_vol += max(0.0, other.last_snapshot.buy_vol_5m)
+            if rival_buy_vol > 0.0:
+                total_kw_buy_vol = snap.buy_vol_5m + rival_buy_vol
+                if (
+                    total_kw_buy_vol > 0.0
+                    and (snap.buy_vol_5m / total_kw_buy_vol)
+                    < self._cfg.sniper_min_og_volume_dominance
+                ):
+                    return "og_volume_split"
 
         if breakdown.total_score < self._cfg.sniper_min_alert_score:
             return "score_below_sniper_min"
