@@ -44,6 +44,12 @@ class BirdeyeClient:
             "turbo", self.CU_COST_TOKEN_LIST
         )
 
+    async def next_cruise_interval_sec(self, base_interval_sec: float = 95.0) -> float:
+        return await self._governor.recommended_cruise_interval_sec(
+            base_interval_sec=base_interval_sec,
+            cu_cost=self.CU_COST_TOKEN_LIST,
+        )
+
     def update_api_key(self, new_key: SecretStr) -> None:
         self._api_key = new_key
 

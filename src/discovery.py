@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import httpx
@@ -135,27 +136,41 @@ class DiscoveryEngine:
     async def _process_snapshots(
         self, snapshots: list[TokenSnapshot], source_tag: str, now_ts: float
     ) -> int:
+        # Evaluate highest net-inflow & earliest-MCap candidates first so the #1 OG
+        # claims any catalyst keyword slot ahead of weaker/higher-MCap copycats.
+        ordered = sorted(
+            snapshots,
+            key=lambda s: (s.buy_vol_5m - s.sell_vol_5m, -s.mcap),
+            reverse=True,
+        )
         enrolled = 0
-        for snap in snapshots:
-            if self._store.should_skip_fast(snap.mint, now_ts):
+        prev_alerts = self._watcher.alerts_dispatched_count
+        for snap in ordered:
+            eval_ts = time.time()
+            if self._store.should_skip_fast(snap.mint, eval_ts):
                 continue
-            has_cat, _, _ = self._catalyst.match_candidate(snap.symbol, snap.name, now_ts)
+            has_cat, _, _ = self._catalyst.match_candidate(snap.symbol, snap.name, eval_ts)
             verdict = evaluate_prefilter(
                 snap,
                 self._cfg,
                 self._store,
-                now_ts=now_ts,
+                now_ts=eval_ts,
                 proactive_catalyst=False,
                 has_catalyst=has_cat,
             )
             if not verdict.passed:
                 continue
+            # Smooth out back-to-back alerts discovered inside the same batch sweep
+            if self._watcher.alerts_dispatched_count > prev_alerts:
+                await asyncio.sleep(1.2)
+                eval_ts = time.time()
+            prev_alerts = self._watcher.alerts_dispatched_count
             if await self._watcher.enroll_candidate(
                 snap=snap,
                 age_minutes=verdict.age_minutes,
                 source_tag=source_tag,
                 is_proactive_dormant=False,
-                now_ts=now_ts,
+                now_ts=eval_ts,
             ):
                 enrolled += 1
         return enrolled

@@ -89,6 +89,9 @@ class ScannerConfig(BaseModel):
     min_watch_mcap_expansion: float = 1.05
     min_alert_score: float = 45.0
     alert_cooldown_seconds: int = 3600
+    catalyst_alert_short_cooldown_sec: float = 180.0
+    catalyst_alert_window_sec: float = 900.0
+    catalyst_max_alerts_per_window: int = 2
 
     # Rate limits & Birdeye Lite CU governor (2.40M / 30d < 2.50M cap)
     jupiter_max_rps: float = 7.0
@@ -96,12 +99,12 @@ class ScannerConfig(BaseModel):
     birdeye_max_rps: float = 8.0
     birdeye_concurrency: int = 3
     birdeye_daily_cu_budget: int = 80000
-    birdeye_screener_daily_cu: int = 50000
-    birdeye_turbo_daily_cu: int = 15000
+    birdeye_screener_daily_cu: int = 55000
+    birdeye_turbo_daily_cu: int = 10000
     birdeye_txs_daily_cu: int = 15000
-    birdeye_cruise_interval_sec: float = 180.0
-    birdeye_turbo_interval_sec: float = 20.0
-    birdeye_turbo_duration_sec: float = 80.0
+    birdeye_cruise_interval_sec: float = 95.0
+    birdeye_turbo_interval_sec: float = 30.0
+    birdeye_turbo_duration_sec: float = 35.0
     birdeye_ws_enabled: bool = False
 
     # Auxiliary zero-CU discovery cadences & health probe
@@ -180,12 +183,16 @@ class ScannerConfig(BaseModel):
             min_net_inflow_with_catalyst_usd=_env_float("MIN_NET_INFLOW_WITH_CATALYST_USD", 350.0),
             min_watch_mcap_expansion=_env_float("MIN_WATCH_MCAP_EXPANSION", 1.05),
             alert_cooldown_seconds=_env_int("ALERT_COOLDOWN_SECONDS", 3600),
+            catalyst_alert_short_cooldown_sec=_env_float("CATALYST_ALERT_SHORT_COOLDOWN_SEC", 180.0),
+            catalyst_alert_window_sec=_env_float("CATALYST_ALERT_WINDOW_SEC", 900.0),
+            catalyst_max_alerts_per_window=_env_int("CATALYST_MAX_ALERTS_PER_WINDOW", 2),
             birdeye_daily_cu_budget=_env_int("BIRDEYE_DAILY_CU_BUDGET", 80000),
-            birdeye_screener_daily_cu=_env_int("BIRDEYE_SCREENER_DAILY_CU", 50000),
-            birdeye_turbo_daily_cu=_env_int("BIRDEYE_TURBO_DAILY_CU", 15000),
+            birdeye_screener_daily_cu=_env_int("BIRDEYE_SCREENER_DAILY_CU", 55000),
+            birdeye_turbo_daily_cu=_env_int("BIRDEYE_TURBO_DAILY_CU", 10000),
             birdeye_txs_daily_cu=_env_int("BIRDEYE_TXS_DAILY_CU", 15000),
-            birdeye_cruise_interval_sec=_env_float("BIRDEYE_CRUISE_INTERVAL_SEC", 180.0),
-            birdeye_turbo_interval_sec=_env_float("BIRDEYE_TURBO_INTERVAL_SEC", 20.0),
+            birdeye_cruise_interval_sec=_env_float("BIRDEYE_CRUISE_INTERVAL_SEC", 95.0),
+            birdeye_turbo_interval_sec=_env_float("BIRDEYE_TURBO_INTERVAL_SEC", 30.0),
+            birdeye_turbo_duration_sec=_env_float("BIRDEYE_TURBO_DURATION_SEC", 35.0),
             birdeye_ws_enabled=_env_bool("BIRDEYE_WS_ENABLED", False),
             health_port=_env_int("CATALYST_HEALTH_PORT", 8795),
         )

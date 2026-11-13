@@ -499,6 +499,28 @@ class StateStore:
                 out.append((str(kw), float(trig), float(exp), float(lsearch), int(cnt)))
         return out
 
+    async def load_recent_catalyst_alert_times(
+        self, since_ts: float
+    ) -> dict[str, list[float]]:
+        if self._db is None:
+            return {}
+        out: dict[str, list[float]] = {}
+        async with self._db.execute(
+            """
+            SELECT w.matched_keyword, a.alerted_at
+            FROM alert_locks a
+            JOIN watched_candidates w ON a.mint = w.mint
+            WHERE a.alerted_at > ? AND w.catalyst_echo = 1 AND w.matched_keyword IS NOT NULL
+            ORDER BY a.alerted_at ASC
+            """,
+            (since_ts,),
+        ) as cur:
+            async for kw, alerted_at in cur:
+                key = str(kw).strip().lower()
+                if key:
+                    out.setdefault(key, []).append(float(alerted_at))
+        return out
+
     # --- Birdeye CU Ledger ---
 
     async def get_daily_cu_usage(self, utc_date: str) -> dict[str, int]:

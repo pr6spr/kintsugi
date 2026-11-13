@@ -92,6 +92,31 @@ class BirdeyeCuGovernor:
             return False
         return sum(usage.values()) + cu_cost <= self._daily_total_cap
 
+    async def recommended_cruise_interval_sec(
+        self,
+        base_interval_sec: float = 95.0,
+        cu_cost: int = 100,
+        now_ts: float | None = None,
+    ) -> float:
+        """
+        Dynamically paces Birdeye screener sweeps across the remaining UTC day so we run
+        smooth ~95s sweeps whenever CU headroom permits while guaranteeing zero mid-day exhaustion.
+        """
+        now = now_ts if now_ts is not None else time.time()
+        dt = datetime.fromtimestamp(now, tz=timezone.utc)
+        seconds_elapsed_today = dt.hour * 3600 + dt.minute * 60 + dt.second
+        remaining_sec = max(300.0, 86400.0 - seconds_elapsed_today)
+
+        day = dt.strftime("%Y-%m-%d")
+        usage = await self._store.get_daily_cu_usage(day)
+        screener_rem = max(0, self._bucket_caps["screener"] - usage.get("screener", 0))
+        total_rem = max(0, self._daily_total_cap - sum(usage.values()))
+        avail_cu = min(screener_rem, total_rem)
+        remaining_sweeps = max(1.0, avail_cu / max(1, cu_cost))
+
+        paced = (remaining_sec / remaining_sweeps) * 1.05
+        return max(base_interval_sec, min(180.0, paced))
+
     async def try_consume(
         self, bucket: str, cu_cost: int, now_ts: float | None = None
     ) -> bool:

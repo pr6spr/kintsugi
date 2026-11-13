@@ -224,11 +224,12 @@ async def run_scanner(cfg: ScannerConfig, dry_run: bool = False, duration_sec: f
                 except Exception as exc:
                     logger.warning("Birdeye sweep error: %s", type(exc).__name__)
                 use_turbo = catalyst.is_turbo_active() and await birdeye.can_turbo_sweep()
-                interval = (
-                    cfg.birdeye_turbo_interval_sec
-                    if use_turbo
-                    else cfg.birdeye_cruise_interval_sec
-                )
+                if use_turbo:
+                    interval = cfg.birdeye_turbo_interval_sec
+                else:
+                    interval = await birdeye.next_cruise_interval_sec(
+                        cfg.birdeye_cruise_interval_sec
+                    )
             else:
                 interval = 30.0  # Check .env every 30s until key is added
 

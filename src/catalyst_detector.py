@@ -14,11 +14,12 @@ from src.state import StateStore
 logger = logging.getLogger(__name__)
 
 TOKEN_RE = re.compile(r"[a-z0-9]{3,24}")
+ORDINAL_OR_MULT_RE = re.compile(r"^\d+(?:st|nd|rd|th|x|k|m|b|s|d|h)$")
 
-# High-frequency generic crypto/meme words excluded from triggering catalyst bursts
+# High-frequency generic crypto/meme & English filler words excluded from triggering catalyst bursts
 STOPWORDS: frozenset[str] = frozenset(
     {
-        "sol", "solana", "coin", "coins", "token", "tokens", "meme", "memes",
+        "sol", "solana", "coin", "coins", "aicoin", "token", "tokens", "meme", "memes",
         "memecoin", "pump", "pumpfun", "fun", "inu", "doge", "shib", "pepe",
         "cat", "cats", "kitty", "dog", "dogs", "puppy", "frog", "ape", "apes",
         "ai", "agi", "agent", "agents", "bot", "bots", "gpt", "llm",
@@ -37,6 +38,19 @@ STOPWORDS: frozenset[str] = frozenset(
         "next", "time", "life", "year", "days", "today", "live", "post", "tweet",
         "news", "play", "game", "world", "love", "like", "more", "most", "very",
         "here", "what", "when", "where", "will", "have", "been", "into", "over",
+        # Generic English / social-meta filler words observed in live launch titles
+        "actual", "actually", "name", "named", "names", "state", "states",
+        "follow", "followed", "following", "followers", "founder", "founders",
+        "artist", "artists", "creator", "creators", "survivor", "called", "calling",
+        "about", "after", "before", "every", "other", "their", "there", "these",
+        "those", "which", "while", "thing", "things", "people", "person", "human",
+        "video", "photo", "image", "picture", "stream", "streaming", "watch",
+        "watching", "tweeted", "posted", "account", "profile", "wallet", "wallets",
+        "holder", "holders", "market", "trading", "trader", "traders", "volume",
+        "price", "chart", "charts", "community", "takeover", "revival", "return",
+        "returns", "only", "ever", "never", "some", "same", "such", "than", "then",
+        "them", "they", "were", "also", "even", "still", "last", "long", "great",
+        "little", "own", "right", "high", "small", "large", "early", "young",
     }
 )
 
@@ -49,11 +63,21 @@ def extract_keywords(symbol: str, name: str) -> set[str]:
     """
     out: set[str] = set()
     sym_clean = re.sub(r"[^a-z0-9]", "", (symbol or "").lower())
-    if 3 <= len(sym_clean) <= 20 and not sym_clean.isdigit() and sym_clean not in STOPWORDS:
+    if (
+        3 <= len(sym_clean) <= 20
+        and not sym_clean.isdigit()
+        and not ORDINAL_OR_MULT_RE.match(sym_clean)
+        and sym_clean not in STOPWORDS
+    ):
         out.add(sym_clean)
 
     for match in TOKEN_RE.findall((name or "").lower()):
-        if len(match) >= 4 and not match.isdigit() and match not in STOPWORDS:
+        if (
+            len(match) >= 4
+            and not match.isdigit()
+            and not ORDINAL_OR_MULT_RE.match(match)
+            and match not in STOPWORDS
+        ):
             out.add(match)
     return out
 

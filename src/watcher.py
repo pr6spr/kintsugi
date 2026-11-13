@@ -202,7 +202,13 @@ class RevivalWatcher:
         self._catalyst = catalyst_detector
         self._on_alert = on_alert
         self._ring: dict[str, WatchedCandidate] = {}
-        self._last_warm_poll_ts: float = 0.0
+        self._warm_shard_last_ts: list[float] = []
+        self._keyword_alert_history: dict[str, list[float]] = {}
+        self._alerts_dispatched_count: int = 0
+
+    @property
+    def alerts_dispatched_count(self) -> int:
+        return self._alerts_dispatched_count
 
     @property
     def active_count(self) -> int:
@@ -229,6 +235,9 @@ class RevivalWatcher:
         restored.sort(key=lambda c: (1 if c.catalyst_echo else 0, c.enrolled_at), reverse=True)
         for wc in restored[: self._cfg.watch_max_candidates]:
             self._ring[wc.mint] = wc
+        self._keyword_alert_history = await self._store.load_recent_catalyst_alert_times(
+            now - self._cfg.catalyst_alert_window_sec
+        )
         logger.info(
             "Hydrated %d persistent watched candidate(s) from SQLite (hot=%d warm=%d)",
             len(self._ring),
@@ -514,13 +523,30 @@ class RevivalWatcher:
             hot_set = {c.mint for c in all_hot}
 
         warm_mints = [m for m in self._ring if m not in hot_set]
-        due_warm = bool(warm_mints) and (
-            (now - self._last_warm_poll_ts) >= self._cfg.watch_warm_poll_interval_sec
-        )
-        if due_warm:
-            self._last_warm_poll_ts = now
+        due_warm_mints: list[str] = []
+        if warm_mints:
+            num_shards = max(
+                1,
+                round(
+                    self._cfg.watch_warm_poll_interval_sec
+                    / max(0.5, self._cfg.watch_poll_interval_sec)
+                ),
+            )
+            if len(self._warm_shard_last_ts) != num_shards:
+                step = self._cfg.watch_warm_poll_interval_sec / num_shards
+                self._warm_shard_last_ts = [
+                    now - self._cfg.watch_warm_poll_interval_sec + idx * step
+                    for idx in range(num_shards)
+                ]
+            for idx, m in enumerate(warm_mints):
+                s_idx = idx % num_shards
+                if (now - self._warm_shard_last_ts[s_idx]) >= self._cfg.watch_warm_poll_interval_sec:
+                    due_warm_mints.append(m)
+            for s_idx in range(num_shards):
+                if (now - self._warm_shard_last_ts[s_idx]) >= self._cfg.watch_warm_poll_interval_sec:
+                    self._warm_shard_last_ts[s_idx] = now
 
-        mints_to_poll = list(hot_set) + (warm_mints if due_warm else [])
+        mints_to_poll = list(hot_set) + due_warm_mints
         if not mints_to_poll:
             return 0
 
@@ -691,9 +717,32 @@ class RevivalWatcher:
             organic_buyers_5m=effective_buyers,
             buy_skew_5m=snap.buy_skew_5m,
             catalyst_echo=wc.catalyst_echo,
+            mcap_usd=snap.mcap,
+            net_buy_5m_usd=net_buy_5m,
+            og_rank=wc.og_rank,
         )
         if breakdown.total_score < self._cfg.min_alert_score:
             return False
+
+        # Per-keyword catalyst burst cap: avoid firing 3 alerts on the same lore keyword
+        # within 90s (e.g. 3 separate 'CTO' coins on 'cuba'), unless an exceptional sub-$5k
+        # Score >= 88 OG wakes up!
+        kw_key = (wc.matched_keyword or "").strip().lower() if wc.catalyst_echo else ""
+        if kw_key:
+            win_cutoff = now_ts - self._cfg.catalyst_alert_window_sec
+            recent_kw_ts = [
+                t for t in self._keyword_alert_history.get(kw_key, []) if t > win_cutoff
+            ]
+            self._keyword_alert_history[kw_key] = recent_kw_ts
+            is_exceptional_og = breakdown.total_score >= 88.0 and snap.mcap <= 5000.0
+            if not is_exceptional_og:
+                if len(recent_kw_ts) >= self._cfg.catalyst_max_alerts_per_window:
+                    return False
+                if (
+                    recent_kw_ts
+                    and (now_ts - recent_kw_ts[-1]) < self._cfg.catalyst_alert_short_cooldown_sec
+                ):
+                    return False
 
         # CRITICAL: Synchronous atomic lock BEFORE awaiting network I/O
         if not self._store.claim_alert_slot_sync(
@@ -701,11 +750,20 @@ class RevivalWatcher:
         ):
             return False
 
+        if kw_key:
+            self._keyword_alert_history.setdefault(kw_key, []).append(now_ts)
+
         dispatched = await self._on_alert(wc, snap, breakdown)
         if not dispatched:
             self._store.release_alert_slot_sync(wc.mint)
+            if kw_key and self._keyword_alert_history.get(kw_key):
+                try:
+                    self._keyword_alert_history[kw_key].remove(now_ts)
+                except ValueError:
+                    pass
             return False
 
+        self._alerts_dispatched_count += 1
         await self._store.persist_alert(
             mint=wc.mint,
             symbol=wc.symbol,
