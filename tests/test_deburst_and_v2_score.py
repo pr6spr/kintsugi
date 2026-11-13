@@ -184,3 +184,106 @@ async def test_warm_tier_staggers_across_4_shards_and_caps_same_keyword_bursts(
     await be.close()
     await rpc.close()
     await store.close()
+
+
+@pytest.mark.asyncio
+async def test_alert_call_log_persists_immutable_subscores_and_repeat_waves(tmp_path: Path) -> None:
+    db_file = tmp_path / "call_log_test.sqlite"
+    store = StateStore(db_file)
+    await store.open()
+
+    cfg = ScannerConfig(alert_cooldown_seconds=3600)
+    gate = AsyncRateGate(4, 20.0)
+    jup = JupiterClient(SecretStr(""), gate)
+    be = BirdeyeClient(SecretStr(""), gate, BirdeyeCuGovernor(store))
+    rpc = SolanaRpcFallback(SecretStr(""), gate)
+    cat = CatalystDetector(cfg, store)
+
+    async def on_alert(
+        _wc: WatchedCandidate, _snap: TokenSnapshot, _b: RevivalScoreBreakdown
+    ) -> bool:
+        return True
+
+    watcher = RevivalWatcher(cfg, store, jup, be, rpc, cat, on_alert=on_alert)
+
+    t0 = 1_800_000_000.0
+    wave1 = TokenSnapshot(
+        mint="RexRepeatMint",
+        symbol="Rex",
+        name="Rex",
+        mcap=4480.0,
+        liquidity=4100.0,
+        usd_price=0.00000448,
+        created_at_ts=t0 - 15 * 3600.0,
+        launchpad="pump.fun",
+        holder_count=94,
+        vol_5m=1650.0,
+        buy_vol_5m=1390.0,
+        sell_vol_5m=260.0,
+        vol_1h=1650.0,
+        vol_24h=1900.0,
+        num_organic_buyers_5m=7,
+        price_change_5m=38.0,
+    )
+    await watcher.enroll_candidate(
+        wave1,
+        age_minutes=900.0,
+        source_tag="screener",
+        is_proactive_dormant=False,
+        now_ts=t0,
+    )
+
+    # Wave 2 after 2 hours (> 1h cooldown) at higher MCap -> must APPEND a 2nd row, never overwrite Wave 1!
+    t2 = t0 + 7200.0
+    wave2 = TokenSnapshot(
+        mint="RexRepeatMint",
+        symbol="Rex",
+        name="Rex",
+        mcap=8800.0,
+        liquidity=6200.0,
+        usd_price=0.00000880,
+        created_at_ts=t0 - 15 * 3600.0,
+        launchpad="pump.fun",
+        holder_count=142,
+        vol_5m=2400.0,
+        buy_vol_5m=1950.0,
+        sell_vol_5m=450.0,
+        vol_1h=2400.0,
+        vol_24h=4100.0,
+        num_organic_buyers_5m=9,
+        price_change_5m=52.0,
+    )
+
+    async def fake_get_by_mints(_mints: list[str]) -> dict[str, TokenSnapshot]:
+        return {"RexRepeatMint": wave2}
+
+    jup.get_by_mints = fake_get_by_mints  # type: ignore[method-assign]
+    for step in range(4):
+        await watcher.poll_once(now_ts=t2 + step * 3.0)
+    # Advance past 10 days in prune_expired check to prove call_log survives forever
+    await store.prune_expired(now_ts=t0 + 10 * 86400.0)
+
+    assert store._db is not None
+    async with store._db.execute(
+        """
+        SELECT score_version, total_score, dormancy_pts, buyers_pts, skew_pts,
+               inflow_pts, mcap_pts, catalyst_pts, mcap_usd, net_buy_5m
+        FROM alert_call_log
+        WHERE mint = 'RexRepeatMint'
+        ORDER BY alerted_at ASC
+        """
+    ) as cur:
+        rows = await cur.fetchall()
+
+    assert len(rows) == 2
+    assert rows[0][0] == "v2"
+    assert rows[0][6] == 6.0   # <= $5k early MCap bonus preserved on Wave 1
+    assert rows[0][8] == 4480.0
+    assert rows[0][9] == 1130.0
+    assert rows[1][6] < 0.0    # $8.8k MCap taper preserved on Wave 2
+    assert rows[1][8] == 8800.0
+
+    await jup.close()
+    await be.close()
+    await rpc.close()
+    await store.close()

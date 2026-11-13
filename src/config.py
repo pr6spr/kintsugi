@@ -69,7 +69,7 @@ class ScannerConfig(BaseModel):
     catalyst_active_ttl_seconds: float = 600.0
 
     # Two-Tier 48-hour persistent watchlist (Hot 3s -> Warm 12s) & ignition rules
-    watch_max_candidates: int = 800
+    watch_max_candidates: int = 2400
     watch_hot_max_candidates: int = 200
     watch_hot_window_seconds: float = 900.0
     watch_proactive_idle_hot_seconds: float = 90.0
@@ -165,7 +165,7 @@ class ScannerConfig(BaseModel):
             multi_wave_min_silence_minutes=_env_float("MULTI_WAVE_MIN_SILENCE_MINUTES", 45.0),
             catalyst_min_silence_minutes=_env_float("CATALYST_MIN_SILENCE_MINUTES", 25.0),
             min_meaningful_swap_usd=_env_float("MIN_MEANINGFUL_SWAP_USD", 5.0),
-            watch_max_candidates=_env_int("WATCH_MAX_CANDIDATES", 800),
+            watch_max_candidates=_env_int("WATCH_MAX_CANDIDATES", 2400),
             watch_hot_max_candidates=_env_int("WATCH_HOT_MAX_CANDIDATES", 200),
             watch_hot_window_seconds=_env_float("WATCH_HOT_WINDOW_SECONDS", 900.0),
             watch_proactive_idle_hot_seconds=_env_float("WATCH_PROACTIVE_IDLE_HOT_SECONDS", 90.0),

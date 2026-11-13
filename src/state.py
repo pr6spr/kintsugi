@@ -5,7 +5,10 @@ from pathlib import Path
 from typing import Iterable
 import aiosqlite
 
-from src.models import WatchedCandidate
+from src.models import TokenSnapshot, WatchedCandidate
+from src.scoring.revival_score import RevivalScoreBreakdown
+
+V2_SCORE_CUTOVER_TS = 1794577120.0  # 2026-11-13 16:38:40 +03:00 release cutover
 
 
 class StateStore:
@@ -87,6 +90,45 @@ class StateStore:
                 last_search_at REAL NOT NULL,
                 mint_count_90s INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS alert_call_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                mint TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                name TEXT NOT NULL DEFAULT '',
+                alerted_at REAL NOT NULL,
+                score_version TEXT NOT NULL DEFAULT 'v2',
+                total_score REAL NOT NULL,
+                conviction_label TEXT NOT NULL DEFAULT '',
+                dormancy_pts REAL,
+                buyers_pts REAL,
+                skew_pts REAL,
+                inflow_pts REAL,
+                mcap_pts REAL,
+                catalyst_pts REAL,
+                mcap_usd REAL NOT NULL,
+                watch_entry_mcap REAL,
+                usd_price REAL,
+                liquidity_usd REAL,
+                age_minutes REAL,
+                silence_minutes REAL,
+                effective_buyers_5m INTEGER,
+                buy_vol_5m REAL,
+                sell_vol_5m REAL,
+                net_buy_5m REAL,
+                buy_skew_5m REAL,
+                price_change_5m REAL,
+                price_change_1h REAL,
+                holder_count INTEGER,
+                dev_balance_pct REAL,
+                top_holders_pct REAL,
+                catalyst_echo INTEGER NOT NULL DEFAULT 0,
+                matched_keyword TEXT,
+                catalyst_mint_count INTEGER NOT NULL DEFAULT 0,
+                og_rank INTEGER,
+                source_tag TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_alert_call_log_alerted_at ON alert_call_log(alerted_at);
+            CREATE INDEX IF NOT EXISTS idx_alert_call_log_mint ON alert_call_log(mint);
             """
         )
         # Idempotent schema migration for pre-existing watched_candidates tables
@@ -105,6 +147,42 @@ class StateStore:
                 WHERE tape_unique_buyers > 0
                    OR (source_tag NOT LIKE 'catalyst:%' AND source_tag NOT LIKE 'runner_og:%');
                 """
+            )
+        # One-time idempotent backfill of pre-existing alert_locks into append-only alert_call_log
+        async with self._db.execute("SELECT COUNT(*) FROM alert_call_log;") as cur:
+            row = await cur.fetchone()
+            call_log_count = int(row[0]) if row else 0
+        if call_log_count == 0:
+            await self._db.execute(
+                """
+                INSERT INTO alert_call_log (
+                    mint, symbol, name, alerted_at, score_version, total_score,
+                    mcap_usd, watch_entry_mcap, age_minutes, silence_minutes,
+                    effective_buyers_5m, catalyst_echo, matched_keyword,
+                    catalyst_mint_count, og_rank, source_tag
+                )
+                SELECT
+                    a.mint,
+                    a.symbol,
+                    COALESCE(w.name, ''),
+                    a.alerted_at,
+                    CASE WHEN a.alerted_at < ? THEN 'v1' ELSE 'v2' END,
+                    a.score,
+                    a.mcap_usd,
+                    w.entry_mcap,
+                    w.age_minutes,
+                    w.silence_minutes,
+                    w.peak_organic_buyers,
+                    COALESCE(w.catalyst_echo, 0),
+                    w.matched_keyword,
+                    COALESCE(w.catalyst_mint_count, 0),
+                    w.og_rank,
+                    COALESCE(w.source_tag, '')
+                FROM alert_locks a
+                LEFT JOIN watched_candidates w ON a.mint = w.mint
+                ORDER BY a.alerted_at ASC;
+                """,
+                (V2_SCORE_CUTOVER_TS,),
             )
         await self._db.commit()
         await self._hydrate_caches(time.time())
@@ -282,6 +360,85 @@ class StateStore:
                 (mint, symbol, now, cooldown_until, mcap_usd, score),
             )
             await self._db.commit()
+
+    async def record_alert_call(
+        self,
+        wc: WatchedCandidate,
+        snap: TokenSnapshot,
+        breakdown: RevivalScoreBreakdown,
+        effective_buyers_5m: int,
+        now_ts: float | None = None,
+        score_version: str = "v2",
+    ) -> None:
+        """
+        Appends an immutable telemetry row for every dispatched call (never overwritten or pruned),
+        preserving full sub-score components and entry market/flow covariates for ROI evaluation.
+        """
+        if self._db is None:
+            return
+        now = now_ts if now_ts is not None else time.time()
+        await self._db.execute(
+            """
+            INSERT INTO alert_call_log (
+                mint, symbol, name, alerted_at, score_version,
+                total_score, conviction_label,
+                dormancy_pts, buyers_pts, skew_pts, inflow_pts, mcap_pts, catalyst_pts,
+                mcap_usd, watch_entry_mcap, usd_price, liquidity_usd,
+                age_minutes, silence_minutes, effective_buyers_5m,
+                buy_vol_5m, sell_vol_5m, net_buy_5m, buy_skew_5m,
+                price_change_5m, price_change_1h,
+                holder_count, dev_balance_pct, top_holders_pct,
+                catalyst_echo, matched_keyword, catalyst_mint_count, og_rank, source_tag
+            ) VALUES (
+                ?, ?, ?, ?, ?,
+                ?, ?,
+                ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?,
+                ?, ?, ?,
+                ?, ?, ?, ?, ?
+            )
+            """,
+            (
+                wc.mint,
+                wc.symbol,
+                wc.name,
+                now,
+                score_version,
+                breakdown.total_score,
+                breakdown.label,
+                breakdown.dormancy_pts,
+                breakdown.buyers_pts,
+                breakdown.skew_pts,
+                breakdown.inflow_pts,
+                breakdown.mcap_pts,
+                breakdown.catalyst_pts,
+                snap.mcap,
+                wc.entry_mcap,
+                snap.usd_price,
+                snap.liquidity,
+                wc.age_minutes,
+                wc.silence_minutes,
+                effective_buyers_5m,
+                snap.buy_vol_5m,
+                snap.sell_vol_5m,
+                snap.buy_vol_5m - snap.sell_vol_5m,
+                snap.buy_skew_5m,
+                snap.price_change_5m,
+                snap.price_change_1h,
+                snap.holder_count,
+                snap.dev_balance_pct,
+                snap.top_holders_pct,
+                1 if wc.catalyst_echo else 0,
+                wc.matched_keyword,
+                wc.catalyst_mint_count,
+                wc.og_rank,
+                wc.source_tag,
+            ),
+        )
+        await self._db.commit()
 
     # --- Persistent 48h Watchlist ---
 
@@ -507,11 +664,10 @@ class StateStore:
         out: dict[str, list[float]] = {}
         async with self._db.execute(
             """
-            SELECT w.matched_keyword, a.alerted_at
-            FROM alert_locks a
-            JOIN watched_candidates w ON a.mint = w.mint
-            WHERE a.alerted_at > ? AND w.catalyst_echo = 1 AND w.matched_keyword IS NOT NULL
-            ORDER BY a.alerted_at ASC
+            SELECT matched_keyword, alerted_at
+            FROM alert_call_log
+            WHERE alerted_at > ? AND catalyst_echo = 1 AND matched_keyword IS NOT NULL
+            ORDER BY alerted_at ASC
             """,
             (since_ts,),
         ) as cur:

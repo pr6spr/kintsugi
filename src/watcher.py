@@ -427,11 +427,16 @@ class RevivalWatcher:
             silence_verified = True
             last_tape_ts = now
 
-        # Enforce total 48h ring capacity by evicting oldest Warm non-catalyst candidate first
+        # Enforce total 48h ring capacity by evicting oldest idle $0-vol Warm candidate first
         if len(self._ring) >= self._cfg.watch_max_candidates:
             victim = min(
                 self._ring.values(),
-                key=lambda c: (1 if c.is_hot(now) else 0, 1 if c.catalyst_echo else 0, c.expires_at),
+                key=lambda c: (
+                    1 if c.is_hot(now) else 0,
+                    1 if (c.last_snapshot is not None and c.last_snapshot.vol_5m > 0.0) else 0,
+                    1 if (c.catalyst_echo and (c.og_rank or 99) <= 8) else 0,
+                    c.expires_at,
+                ),
             )
             self._ring.pop(victim.mint, None)
             await self._store.remove_watched_candidate(victim.mint)
@@ -771,6 +776,14 @@ class RevivalWatcher:
             score=breakdown.total_score,
             cooldown_seconds=self._cfg.alert_cooldown_seconds,
             now_ts=now_ts,
+        )
+        await self._store.record_alert_call(
+            wc=wc,
+            snap=snap,
+            breakdown=breakdown,
+            effective_buyers_5m=effective_buyers,
+            now_ts=now_ts,
+            score_version="v2",
         )
         # Keep in the 48h watchlist (demoted to Warm Tier while on cooldown); require fresh
         # silence verification if a second multi-wave revival occurs after cooldown expires.
