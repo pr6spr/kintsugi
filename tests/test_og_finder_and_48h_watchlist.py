@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 import httpx
 from pydantic import SecretStr
@@ -312,7 +313,8 @@ async def test_48h_two_tier_watchlist_hot_warm_promotion_and_sqlite_persistence(
 ) -> None:
     db_file = tmp_path / "persist.sqlite"
     cfg = ScannerConfig(db_path=db_file, sniper_mode=False)
-    assert cfg.watch_ttl_seconds == 48.0 * 3600.0
+    assert cfg.watch_ttl_seconds == 12.0 * 3600.0
+    assert cfg.watch_catalyst_ttl_seconds == 8.0 * 3600.0
 
     store = StateStore(db_file)
     await store.open()
@@ -360,7 +362,7 @@ async def test_48h_two_tier_watchlist_hot_warm_promotion_and_sqlite_persistence(
     assert watcher.hot_count(t0) == 1
     assert watcher.warm_count(t0) == 0
 
-    # Simulate service restart 20 minutes later (past 15m Hot window -> now in Warm Tier!)
+    # Simulate service restart 20 minutes later (past 90s idle Hot window -> now in Warm Tier!)
     await store.close()
 
     store2 = StateStore(db_file)
@@ -386,12 +388,12 @@ async def test_48h_two_tier_watchlist_hot_warm_promotion_and_sqlite_persistence(
     await watcher2.poll_once(now_ts=t_20m)
     assert polled_calls == 1
 
-    # 3 seconds later: Warm candidate is NOT re-polled yet (saves credits!)
+    # 3 seconds later: single Warm shard candidate is NOT re-polled yet (saves credits!)
     await watcher2.poll_once(now_ts=t_20m + 3.0)
     assert polled_calls == 1
 
-    # 26 hours later (< 48h TTL!): scout buy ($60 vol_5m) hits on Warm poll -> promotes back to Hot Tier!
-    t_26h = t0 + 26 * 3600.0
+    # 5 hours later (< 8h Catalyst TTL!): scout buy ($60 vol_5m) hits on Warm poll -> promotes back to Hot Tier!
+    t_5h = t0 + 5 * 3600.0
     current_snap = TokenSnapshot(
         mint=mint,
         symbol="GHOST",
@@ -406,9 +408,9 @@ async def test_48h_two_tier_watchlist_hot_warm_promotion_and_sqlite_persistence(
         num_organic_buyers_5m=1,
         price_change_5m=10.4,
     )
-    await watcher2.poll_once(now_ts=t_26h)
-    assert watcher2.hot_count(t_26h) == 1
-    assert watcher2.warm_count(t_26h) == 0
+    await watcher2.poll_once(now_ts=t_5h)
+    assert watcher2.hot_count(t_5h) == 1
+    assert watcher2.warm_count(t_5h) == 0
 
     # 3 seconds later (now in 3s Hot Tier!): full wakeup hits -> alerts immediately!
     current_snap = TokenSnapshot(
@@ -426,28 +428,131 @@ async def test_48h_two_tier_watchlist_hot_warm_promotion_and_sqlite_persistence(
         num_organic_buyers_5m=3,
         price_change_5m=125.0,
     )
-    fired = await watcher2.poll_once(now_ts=t_26h + 3.0)
+    fired = await watcher2.poll_once(now_ts=t_5h + 3.0)
     assert fired == 1
     assert alerted == [mint]
-    # Still retained in the 48h watchlist (demoted to Warm Tier while on cooldown)!
+    # Still retained in the 8h Catalyst watchlist (demoted to Warm Tier while on cooldown)!
     assert watcher2.active_count == 1
-    assert watcher2.hot_count(t_26h + 3.0) == 0
-    assert watcher2.warm_count(t_26h + 3.0) == 1
+    assert watcher2.hot_count(t_5h + 3.0) == 0
+    assert watcher2.warm_count(t_5h + 3.0) == 1
 
-    # Simulate ANOTHER restart at 30h -> still restored from SQLite!
+    # Simulate ANOTHER restart at 6.5h -> still restored from SQLite!
     await watcher2.flush_to_store()
     await store2.close()
 
     store3 = StateStore(db_file)
     await store3.open()
     watcher3 = RevivalWatcher(cfg, store3, jup, be, rpc, cat, on_alert=on_alert)
-    assert await watcher3.hydrate_from_store(now_ts=t0 + 30 * 3600.0) == 1
+    assert await watcher3.hydrate_from_store(now_ts=t0 + 6.5 * 3600.0) == 1
 
-    # Only cleared once full 48 hours have elapsed!
-    await watcher3.poll_once(now_ts=t0 + 48 * 3600.0 + 1.0)
+    # Cleared once full 8h Catalyst TTL has elapsed!
+    await watcher3.poll_once(now_ts=t0 + 8 * 3600.0 + 1.0)
     assert watcher3.active_count == 0
 
     await jup.close()
     await be.close()
     await rpc.close()
     await store3.close()
+
+
+@pytest.mark.asyncio
+async def test_legacy_48h_ttl_clamping_and_parallel_jupiter_get_by_mints(
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "clamp.sqlite"
+    cfg = ScannerConfig(db_path=db_file, sniper_mode=False)
+    store = StateStore(db_file)
+    await store.open()
+
+    now = 1_763_200_000.0
+
+    def _legacy_wc(mint: str, age_hours: float, catalyst: bool) -> WatchedCandidate:
+        enrolled = now - age_hours * 3600.0
+        return WatchedCandidate(
+            mint=mint,
+            symbol=mint[:5].upper(),
+            name=mint,
+            created_at_ts=enrolled - 86400.0,
+            age_minutes=1440.0,
+            enrolled_at=enrolled,
+            expires_at=enrolled + 48.0 * 3600.0,  # Legacy 48h expiry
+            hot_until_ts=enrolled + 90.0,
+            entry_mcap=3000.0,
+            silence_minutes=180.0,
+            catalyst_echo=catalyst,
+            matched_keyword="alpha" if catalyst else None,
+            og_rank=1 if catalyst else None,
+        )
+
+    await store.upsert_watched_candidate(_legacy_wc("Cat5hMint11111111111111111111111", 5.0, True))
+    await store.upsert_watched_candidate(_legacy_wc("Cat9hExpired11111111111111111111", 9.0, True))
+    await store.upsert_watched_candidate(_legacy_wc("Org10hMint1111111111111111111111", 10.0, False))
+    await store.upsert_watched_candidate(_legacy_wc("Org14hExpired1111111111111111111", 14.0, False))
+
+    gov = BirdeyeCuGovernor(store)
+    gate = AsyncRateGate(4, 50.0)
+    jup = JupiterClient(SecretStr(""), gate)
+    be = BirdeyeClient(SecretStr(""), gate, gov)
+    rpc = SolanaRpcFallback(SecretStr(""), gate)
+    cat = CatalystDetector(cfg, store)
+
+    async def noop_alert(
+        _wc: WatchedCandidate, _snap: TokenSnapshot, _score: RevivalScoreBreakdown
+    ) -> bool:
+        return True
+
+    watcher = RevivalWatcher(cfg, store, jup, be, rpc, cat, on_alert=noop_alert)
+    restored = await watcher.hydrate_from_store(now_ts=now)
+    assert restored == 2
+
+    persisted = {wc.mint: wc for wc in await store.load_watched_candidates(now)}
+    assert set(persisted.keys()) == {
+        "Cat5hMint11111111111111111111111",
+        "Org10hMint1111111111111111111111",
+    }
+    assert persisted["Cat5hMint11111111111111111111111"].expires_at == pytest.approx(
+        (now - 5.0 * 3600.0) + 8.0 * 3600.0
+    )
+    assert persisted["Org10hMint1111111111111111111111"].expires_at == pytest.approx(
+        (now - 10.0 * 3600.0) + 12.0 * 3600.0
+    )
+
+    # Verify concurrent 100-mint chunking in JupiterClient.get_by_mints
+    in_flight = 0
+    peak_in_flight = 0
+    chunk_sizes: list[int] = []
+
+    async def fake_get_json(_path: str, params: dict[str, str] | None = None) -> list[dict[str, object]]:
+        nonlocal in_flight, peak_in_flight
+        q = (params or {}).get("query", "")
+        batch = [m for m in q.split(",") if m]
+        chunk_sizes.append(len(batch))
+        in_flight += 1
+        peak_in_flight = max(peak_in_flight, in_flight)
+        await asyncio.sleep(0.02)
+        in_flight -= 1
+        return [
+            {
+                "id": m,
+                "symbol": f"T{idx}",
+                "name": f"Token {idx}",
+                "mcap": 4000.0,
+                "liquidity": 3000.0,
+                "usdPrice": 0.000004,
+            }
+            for idx, m in enumerate(batch)
+        ]
+
+    jup._get_json = fake_get_json  # type: ignore[method-assign]
+    mints = [f"MintIdx{i:04d}111111111111111111111111" for i in range(250)] + [
+        "MintIdx0000111111111111111111111111"
+    ]
+    snaps = await jup.get_by_mints(mints)
+    assert len(snaps) == 250
+    assert sorted(chunk_sizes) == [50, 100, 100]
+    assert peak_in_flight >= 2
+
+    await jup.close()
+    await be.close()
+    await rpc.close()
+    await store.close()

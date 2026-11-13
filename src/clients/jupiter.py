@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime
 from typing import Any
@@ -162,12 +163,19 @@ class JupiterClient:
                 return []
 
     async def get_by_mints(self, mints: list[str]) -> dict[str, TokenSnapshot]:
-        """Batches mint lookups in chunks of 100 (1 Jupiter credit per batch)."""
+        """Batches mint lookups in concurrent chunks of 100 (gated by AsyncRateGate)."""
         unique = list(dict.fromkeys(m.strip() for m in mints if m.strip()))
+        if not unique:
+            return {}
+        chunks = [unique[idx : idx + 100] for idx in range(0, len(unique), 100)]
+        if len(chunks) == 1:
+            batch_results = [await self._get_json("search", params={"query": ",".join(chunks[0])})]
+        else:
+            batch_results = await asyncio.gather(
+                *(self._get_json("search", params={"query": ",".join(c)}) for c in chunks)
+            )
         out: dict[str, TokenSnapshot] = {}
-        for idx in range(0, len(unique), 100):
-            chunk = unique[idx : idx + 100]
-            rows = await self._get_json("search", params={"query": ",".join(chunk)})
+        for rows in batch_results:
             for item in rows:
                 snap = parse_jupiter_token(item)
                 if snap is not None:

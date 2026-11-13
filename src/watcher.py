@@ -255,6 +255,18 @@ class RevivalWatcher:
             if max_og > 0 and wc.catalyst_echo and wc.og_rank is not None and wc.og_rank > max_og:
                 await self._store.remove_watched_candidate(wc.mint)
                 continue
+            ttl = (
+                self._cfg.watch_catalyst_ttl_seconds
+                if wc.catalyst_echo
+                else self._cfg.watch_ttl_seconds
+            )
+            clamped_exp = min(wc.expires_at, wc.enrolled_at + ttl)
+            if clamped_exp <= now:
+                await self._store.remove_watched_candidate(wc.mint)
+                continue
+            if clamped_exp != wc.expires_at:
+                wc.expires_at = clamped_exp
+                await self._store.upsert_watched_candidate(wc)
             if len(self._ring) < self._cfg.watch_max_candidates:
                 self._ring[wc.mint] = wc
         self._keyword_alert_history = await self._store.load_recent_catalyst_alert_times(
