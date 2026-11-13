@@ -25,6 +25,8 @@ async def test_sniper_mode_filters_noise_logs_shadow_counterfactuals_and_confirm
     db_file = tmp_path / "sniper.sqlite"
     cfg = ScannerConfig(db_path=db_file)  # Default: sniper_mode=True!
     assert cfg.sniper_mode is True
+    assert cfg.sniper_max_mcap_catalyst_usd == 10000.0
+    assert cfg.sniper_max_mcap_organic_usd == 10000.0
     assert cfg.alert_cooldown_seconds == 86400
 
     store = StateStore(db_file)

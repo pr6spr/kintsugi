@@ -96,8 +96,8 @@ class ScannerConfig(BaseModel):
     # Sniper Quality-Over-Quantity Mode (Stage 2 live dispatch filter; suppressed Stage 1
     # wakeups are still logged to SQLite with dispatched=0 for counterfactual ROI analysis)
     sniper_mode: bool = True
-    sniper_max_mcap_organic_usd: float = 9500.0
-    sniper_max_mcap_catalyst_usd: float = 6500.0
+    sniper_max_mcap_organic_usd: float = 10000.0
+    sniper_max_mcap_catalyst_usd: float = 10000.0
     sniper_min_buy_vol_organic_usd: float = 900.0
     sniper_min_buy_vol_catalyst_usd: float = 550.0
     sniper_min_net_inflow_organic_usd: float = 550.0
@@ -214,8 +214,8 @@ class ScannerConfig(BaseModel):
             catalyst_alert_window_sec=_env_float("CATALYST_ALERT_WINDOW_SEC", 1800.0),
             catalyst_max_alerts_per_window=_env_int("CATALYST_MAX_ALERTS_PER_WINDOW", 1),
             sniper_mode=_env_bool("SNIPER_MODE", True),
-            sniper_max_mcap_organic_usd=_env_float("SNIPER_MAX_MCAP_ORGANIC_USD", 9500.0),
-            sniper_max_mcap_catalyst_usd=_env_float("SNIPER_MAX_MCAP_CATALYST_USD", 6500.0),
+            sniper_max_mcap_organic_usd=_env_float("SNIPER_MAX_MCAP_ORGANIC_USD", 10000.0),
+            sniper_max_mcap_catalyst_usd=_env_float("SNIPER_MAX_MCAP_CATALYST_USD", 10000.0),
             sniper_min_buy_vol_organic_usd=_env_float("SNIPER_MIN_BUY_VOL_ORGANIC_USD", 900.0),
             sniper_min_buy_vol_catalyst_usd=_env_float("SNIPER_MIN_BUY_VOL_CATALYST_USD", 550.0),
             sniper_min_net_inflow_organic_usd=_env_float("SNIPER_MIN_NET_INFLOW_ORGANIC_USD", 550.0),
