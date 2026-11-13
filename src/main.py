@@ -223,9 +223,10 @@ async def run_scanner(cfg: ScannerConfig, dry_run: bool = False, duration_sec: f
                     await discovery.run_birdeye_sweep_once()
                 except Exception as exc:
                     logger.warning("Birdeye sweep error: %s", type(exc).__name__)
+                use_turbo = catalyst.is_turbo_active() and await birdeye.can_turbo_sweep()
                 interval = (
                     cfg.birdeye_turbo_interval_sec
-                    if catalyst.is_turbo_active()
+                    if use_turbo
                     else cfg.birdeye_cruise_interval_sec
                 )
             else:
@@ -237,7 +238,12 @@ async def run_scanner(cfg: ScannerConfig, dry_run: bool = False, duration_sec: f
                 if await _sleep_or_stop(stop_evt, step):
                     return
                 waited += step
-                if birdeye.enabled and catalyst.is_turbo_active() and waited >= cfg.birdeye_turbo_interval_sec:
+                if (
+                    birdeye.enabled
+                    and catalyst.is_turbo_active()
+                    and waited >= cfg.birdeye_turbo_interval_sec
+                    and await birdeye.can_turbo_sweep()
+                ):
                     break
 
     async def _aux_discovery_loop() -> None:

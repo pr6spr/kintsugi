@@ -39,6 +39,11 @@ class BirdeyeClient:
     def enabled(self) -> bool:
         return bool(self._api_key.get_secret_value())
 
+    async def can_turbo_sweep(self) -> bool:
+        return self.enabled and await self._governor.has_budget(
+            "turbo", self.CU_COST_TOKEN_LIST
+        )
+
     def update_api_key(self, new_key: SecretStr) -> None:
         self._api_key = new_key
 

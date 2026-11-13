@@ -79,6 +79,19 @@ class BirdeyeCuGovernor:
         )
         return dt.strftime("%Y-%m-%d")
 
+    async def has_budget(
+        self, bucket: str, cu_cost: int, now_ts: float | None = None
+    ) -> bool:
+        if bucket not in self._bucket_caps:
+            raise ValueError(f"Unknown CU bucket: {bucket}")
+        if cu_cost <= 0:
+            return True
+        day = self._utc_day(now_ts)
+        usage = await self._store.get_daily_cu_usage(day)
+        if usage.get(bucket, 0) + cu_cost > self._bucket_caps[bucket]:
+            return False
+        return sum(usage.values()) + cu_cost <= self._daily_total_cap
+
     async def try_consume(
         self, bucket: str, cu_cost: int, now_ts: float | None = None
     ) -> bool:

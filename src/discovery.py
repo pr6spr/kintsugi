@@ -164,7 +164,7 @@ class DiscoveryEngine:
         if not self._birdeye.enabled:
             return 0
 
-        turbo = self._catalyst.is_turbo_active()
+        turbo = self._catalyst.is_turbo_active() and await self._birdeye.can_turbo_sweep()
         bucket = "turbo" if turbo else "screener"
         idx = self._birdeye_sweep_idx % 4
         self._birdeye_sweep_idx += 1
