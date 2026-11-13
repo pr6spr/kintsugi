@@ -1,0 +1,198 @@
+from __future__ import annotations
+
+import logging
+import time
+import httpx
+
+from src.catalyst_detector import CatalystDetector
+from src.clients.birdeye import BirdeyeClient
+from src.clients.jupiter import JupiterClient
+from src.config import ScannerConfig
+from src.models import TokenSnapshot
+from src.prefilter import evaluate_prefilter
+from src.rate_limit import AsyncRateGate
+from src.state import StateStore
+from src.watcher import RevivalWatcher
+
+logger = logging.getLogger(__name__)
+
+
+class DiscoveryEngine:
+    """
+    Coordinates all discovery channels into Prefilter -> RevivalWatcher:
+    1) Proactive OG Keyword Hunter (triggered immediately by CatalystDetector)
+    2) Adaptive Birdeye /defi/v3/token/list (180s cruise / 20s turbo on catalyst burst)
+    3) Zero-CU Fast Sweeps (Jupiter 5m organic/trending + GeckoTerminal 5m Solana pools)
+    """
+
+    GECKO_TRENDING_URL = (
+        "https://api.geckoterminal.com/api/v2/networks/solana/trending_pools"
+    )
+
+    def __init__(
+        self,
+        config: ScannerConfig,
+        store: StateStore,
+        jupiter: JupiterClient,
+        birdeye: BirdeyeClient,
+        catalyst: CatalystDetector,
+        watcher: RevivalWatcher,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self._cfg = config
+        self._store = store
+        self._jupiter = jupiter
+        self._birdeye = birdeye
+        self._catalyst = catalyst
+        self._watcher = watcher
+        self._owns_client = http_client is None
+        self._http = http_client or httpx.AsyncClient(timeout=10.0)
+        self._gecko_gate = AsyncRateGate(max_concurrency=2, max_rps=0.4)
+        self._birdeye_sort_toggle = False
+        self._jup_cat_idx = 0
+
+    async def close(self) -> None:
+        if self._owns_client:
+            await self._http.aclose()
+
+    async def handle_proactive_keyword_burst(self, keyword: str, burst_count: int) -> int:
+        """
+        Proactively searches Jupiter for all existing dormant >=90m, <=$22k tokens matching
+        the bursting slop keyword, enrolling valid dormant OGs into 3s watch immediately.
+        """
+        now = time.time()
+        candidates = await self._jupiter.search_keyword(keyword)
+        enrolled = 0
+        for snap in candidates:
+            if self._store.should_skip_fast(snap.mint, now):
+                continue
+            verdict = evaluate_prefilter(
+                snap,
+                self._cfg,
+                self._store,
+                now_ts=now,
+                proactive_catalyst=True,
+            )
+            if not verdict.passed:
+                continue
+            ok = await self._watcher.enroll_candidate(
+                snap=snap,
+                age_minutes=verdict.age_minutes,
+                source_tag=f"catalyst:{keyword}",
+                is_proactive_dormant=verdict.is_proactive_dormant,
+                forced_keyword=keyword,
+                forced_burst_count=burst_count,
+                now_ts=now,
+            )
+            if ok:
+                enrolled += 1
+
+        if enrolled > 0:
+            logger.info(
+                "Proactive search for '%s' enrolled %d dormant OG candidate(s)",
+                keyword,
+                enrolled,
+            )
+        return enrolled
+
+    async def ingest_mints(self, raw_mints: list[str], source_tag: str) -> int:
+        now = time.time()
+        filtered = [
+            m for m in dict.fromkeys(raw_mints) if m and not self._store.should_skip_fast(m, now)
+        ]
+        if not filtered:
+            return 0
+
+        snapshots = await self._jupiter.get_by_mints(filtered)
+        return await self._process_snapshots(list(snapshots.values()), source_tag, now)
+
+    async def _process_snapshots(
+        self, snapshots: list[TokenSnapshot], source_tag: str, now_ts: float
+    ) -> int:
+        enrolled = 0
+        for snap in snapshots:
+            if self._store.should_skip_fast(snap.mint, now_ts):
+                continue
+            verdict = evaluate_prefilter(
+                snap, self._cfg, self._store, now_ts=now_ts, proactive_catalyst=False
+            )
+            if not verdict.passed:
+                continue
+            if await self._watcher.enroll_candidate(
+                snap=snap,
+                age_minutes=verdict.age_minutes,
+                source_tag=source_tag,
+                is_proactive_dormant=False,
+                now_ts=now_ts,
+            ):
+                enrolled += 1
+        return enrolled
+
+    async def run_birdeye_sweep_once(self) -> int:
+        if not self._birdeye.enabled:
+            return 0
+
+        turbo = self._catalyst.is_turbo_active()
+        bucket = "turbo" if turbo else "screener"
+        self._birdeye_sort_toggle = not self._birdeye_sort_toggle
+        sort_by = "v5mUSD" if self._birdeye_sort_toggle else "trade_1h_count"
+
+        mints = await self._birdeye.list_microcap_candidates(
+            min_mcap=self._cfg.min_market_cap_usd,
+            max_mcap=self._cfg.ingest_max_market_cap_usd,
+            min_liquidity=self._cfg.min_liquidity_usd,
+            sort_by=sort_by,
+            limit=50,
+            bucket=bucket,
+        )
+        return await self.ingest_mints(mints, source_tag=f"birdeye_{bucket}:{sort_by}")
+
+    async def run_aux_zero_cu_sweep_once(self) -> int:
+        now = time.time()
+        categories = ("toporganicscore", "toptrending", "toptraded")
+        cat = categories[self._jup_cat_idx % len(categories)]
+        self._jup_cat_idx += 1
+
+        snaps = await self._jupiter.get_category_5m(category=cat, limit=100)
+        enrolled = await self._process_snapshots(snaps, f"jup_{cat}_5m", now)
+
+        # Supplement with GeckoTerminal 5m Solana pools (free public endpoint)
+        gecko_mints = await self._fetch_gecko_5m_mints()
+        if gecko_mints:
+            enrolled += await self.ingest_mints(gecko_mints, "gecko_5m")
+        return enrolled
+
+    async def _fetch_gecko_5m_mints(self) -> list[str]:
+        async with self._gecko_gate.acquire():
+            try:
+                resp = await self._http.get(
+                    self.GECKO_TRENDING_URL,
+                    params={"duration": "5m", "page": 1},
+                    headers={"Accept": "application/json;version=20230302"},
+                )
+                if resp.status_code != 200:
+                    return []
+                body = resp.json()
+            except httpx.HTTPError:
+                return []
+
+        rows = (body or {}).get("data") or []
+        mints: list[str] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            attrs = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
+            fdv_raw = attrs.get("fdv_usd") or attrs.get("market_cap_usd")
+            if fdv_raw is not None:
+                try:
+                    fdv = float(fdv_raw)
+                    if fdv > self._cfg.ingest_max_market_cap_usd or fdv < self._cfg.min_market_cap_usd:
+                        continue
+                except (TypeError, ValueError):
+                    pass
+
+            rels = row.get("relationships") if isinstance(row.get("relationships"), dict) else {}
+            base = ((rels.get("base_token") or {}).get("data") or {}).get("id") or ""
+            if isinstance(base, str) and base.startswith("solana_"):
+                mints.append(base[len("solana_") :])
+        return mints

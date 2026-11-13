@@ -1,0 +1,236 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import signal
+import sys
+import httpx
+
+from src.catalyst_detector import CatalystDetector
+from src.clients.birdeye import BirdeyeClient
+from src.clients.jupiter import JupiterClient
+from src.clients.pumpportal import PumpPortalStream
+from src.clients.rpc_fallback import SolanaRpcFallback
+from src.config import ScannerConfig
+from src.discovery import DiscoveryEngine
+from src.rate_limit import AsyncRateGate, BirdeyeCuGovernor
+from src.state import StateStore
+from src.telegram import TelegramNotifier
+from src.watcher import RevivalWatcher
+
+logger = logging.getLogger("catalyst_scanner")
+
+
+async def _sleep_or_stop(stop_evt: asyncio.Event, seconds: float) -> bool:
+    """Returns True if stop_evt fired, False if timeout elapsed."""
+    try:
+        await asyncio.wait_for(stop_evt.wait(), timeout=max(0.1, seconds))
+        return True
+    except asyncio.TimeoutError:
+        return False
+
+
+async def run_scanner(cfg: ScannerConfig, dry_run: bool = False, duration_sec: float = 0.0) -> None:
+    if not cfg.has_jupiter():
+        logger.error("JUPITER_API_KEY is empty in .env; cannot start scanner.")
+        sys.exit(1)
+
+    store = StateStore(cfg.db_path)
+    await store.open()
+
+    cu_governor = BirdeyeCuGovernor(
+        store=store,
+        daily_total_cap=cfg.birdeye_daily_cu_budget,
+        screener_cap=cfg.birdeye_screener_daily_cu,
+        turbo_cap=cfg.birdeye_turbo_daily_cu,
+        txs_cap=cfg.birdeye_txs_daily_cu,
+    )
+
+    shared_http = httpx.AsyncClient(
+        timeout=12.0,
+        limits=httpx.Limits(max_connections=30, max_keepalive_connections=15),
+    )
+
+    jup_gate = AsyncRateGate(cfg.jupiter_concurrency, cfg.jupiter_max_rps)
+    be_gate = AsyncRateGate(cfg.birdeye_concurrency, cfg.birdeye_max_rps)
+    rpc_gate = AsyncRateGate(max_concurrency=4, max_rps=8.0)
+
+    jupiter = JupiterClient(cfg.jupiter_api_key, jup_gate, http_client=shared_http)
+    birdeye = BirdeyeClient(cfg.birdeye_api_key, be_gate, cu_governor, http_client=shared_http)
+    rpc_fallback = SolanaRpcFallback(cfg.alchemy_rpc_url, rpc_gate, http_client=shared_http)
+    notifier = TelegramNotifier(
+        cfg.telegram_bot_token,
+        cfg.telegram_chat_id,
+        dry_run=dry_run,
+        http_client=shared_http,
+    )
+
+    discovery_ref: list[DiscoveryEngine] = []
+
+    async def _on_keyword_burst(keyword: str, count: int) -> None:
+        if discovery_ref:
+            await discovery_ref[0].handle_proactive_keyword_burst(keyword, count)
+
+    catalyst = CatalystDetector(cfg, store, on_keyword_burst=_on_keyword_burst)
+    watcher = RevivalWatcher(
+        config=cfg,
+        store=store,
+        jupiter=jupiter,
+        birdeye=birdeye,
+        rpc_fallback=rpc_fallback,
+        catalyst_detector=catalyst,
+        on_alert=notifier.send_revival_alert,
+    )
+    discovery = DiscoveryEngine(
+        config=cfg,
+        store=store,
+        jupiter=jupiter,
+        birdeye=birdeye,
+        catalyst=catalyst,
+        watcher=watcher,
+        http_client=shared_http,
+    )
+    discovery_ref.append(discovery)
+
+    pump_stream = PumpPortalStream(on_launch=lambda evt: _ingest_launch_discard(catalyst, evt))
+
+    stop_evt = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_evt.set)
+        except NotImplementedError:
+            pass
+
+    logger.info(
+        "Starting Solana Catalyst Revival Scanner | dry_run=%s | min_age=%.0fm | max_mc=$%.0f | birdeye=%s | alchemy_fallback=%s",
+        dry_run,
+        cfg.min_token_age_minutes,
+        cfg.alert_max_market_cap_usd,
+        "enabled" if birdeye.enabled else "waiting_for_key (using zero-CU + RPC fallback)",
+        "enabled" if rpc_fallback.enabled else "disabled",
+    )
+
+    async def _jupiter_recent_loop() -> None:
+        while not stop_evt.is_set():
+            try:
+                launches = await jupiter.get_recent_launches()
+                for evt in launches:
+                    await catalyst.ingest_launch(evt)
+            except Exception as exc:
+                logger.warning("Jupiter /recent loop error: %s", type(exc).__name__)
+            if await _sleep_or_stop(stop_evt, cfg.jupiter_recent_interval_sec):
+                break
+
+    async def _birdeye_screener_loop() -> None:
+        while not stop_evt.is_set():
+            if birdeye.enabled:
+                try:
+                    await discovery.run_birdeye_sweep_once()
+                except Exception as exc:
+                    logger.warning("Birdeye sweep error: %s", type(exc).__name__)
+            interval = (
+                cfg.birdeye_turbo_interval_sec
+                if catalyst.is_turbo_active()
+                else cfg.birdeye_cruise_interval_sec
+            )
+            # Wake faster if catalyst turbo activates mid-sleep
+            waited = 0.0
+            while waited < interval and not stop_evt.is_set():
+                step = min(5.0, interval - waited)
+                if await _sleep_or_stop(stop_evt, step):
+                    return
+                waited += step
+                if catalyst.is_turbo_active() and waited >= cfg.birdeye_turbo_interval_sec:
+                    break
+
+    async def _aux_discovery_loop() -> None:
+        while not stop_evt.is_set():
+            try:
+                await discovery.run_aux_zero_cu_sweep_once()
+            except Exception as exc:
+                logger.warning("Aux discovery error: %s", type(exc).__name__)
+            if await _sleep_or_stop(stop_evt, cfg.aux_discovery_interval_sec):
+                break
+
+    async def _watcher_poll_loop() -> None:
+        while not stop_evt.is_set():
+            try:
+                await watcher.poll_once()
+            except Exception as exc:
+                logger.warning("Watcher poll error: %s", type(exc).__name__)
+            if await _sleep_or_stop(stop_evt, cfg.watch_poll_interval_sec):
+                break
+
+    async def _telemetry_and_prune_loop() -> None:
+        while not stop_evt.is_set():
+            if await _sleep_or_stop(stop_evt, 60.0):
+                break
+            try:
+                await store.prune_expired()
+                cu_snap = await cu_governor.snapshot()
+                active_kws = list(catalyst.active_keywords().keys())
+                logger.info(
+                    "HEARTBEAT | watching=%d | active_catalysts=%s | birdeye_cu_today=%d/%d (scr=%d turbo=%d txs=%d)",
+                    watcher.active_count,
+                    active_kws or "none",
+                    cu_snap["total"],
+                    cu_snap["cap"],
+                    cu_snap["screener"],
+                    cu_snap["turbo"],
+                    cu_snap["txs"],
+                )
+            except Exception as exc:
+                logger.warning("Telemetry error: %s", type(exc).__name__)
+
+    tasks = [
+        asyncio.create_task(pump_stream.run_forever(), name="pumpportal_ws"),
+        asyncio.create_task(_jupiter_recent_loop(), name="jupiter_recent"),
+        asyncio.create_task(_birdeye_screener_loop(), name="birdeye_screener"),
+        asyncio.create_task(_aux_discovery_loop(), name="aux_discovery"),
+        asyncio.create_task(_watcher_poll_loop(), name="watcher_poll"),
+        asyncio.create_task(_telemetry_and_prune_loop(), name="telemetry"),
+    ]
+
+    try:
+        if duration_sec > 0:
+            await _sleep_or_stop(stop_evt, duration_sec)
+            stop_evt.set()
+        else:
+            await stop_evt.wait()
+    finally:
+        pump_stream.stop()
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await shared_http.aclose()
+        await store.close()
+        logger.info("Scanner stopped cleanly.")
+
+
+async def _ingest_launch_discard(catalyst: CatalystDetector, evt) -> None:
+    await catalyst.ingest_launch(evt)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Solana Sub-$20k Catalyst Revival Scanner")
+    parser.add_argument("--dry-run", action="store_true", help="Log alerts without sending Telegram messages")
+    parser.add_argument("--duration-sec", type=float, default=0.0, help="Stop automatically after N seconds (0 = run forever)")
+    parser.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
+    args = parser.parse_args()
+
+    logging.basicConfig(
+        level=getattr(logging, args.log_level),
+        format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("websockets").setLevel(logging.WARNING)
+
+    cfg = ScannerConfig.from_env()
+    asyncio.run(run_scanner(cfg, dry_run=args.dry_run, duration_sec=args.duration_sec))
+
+
+if __name__ == "__main__":
+    main()

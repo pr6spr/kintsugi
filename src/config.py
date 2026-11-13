@@ -1,0 +1,152 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from dotenv import load_dotenv
+from pydantic import BaseModel, Field, SecretStr
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return float(raw.strip())
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return int(float(raw.strip()))
+
+
+class ScannerConfig(BaseModel):
+    # Secrets strictly wrapped in SecretStr so logs/reprs never leak credentials
+    jupiter_api_key: SecretStr = Field(default=SecretStr(""))
+    birdeye_api_key: SecretStr = Field(default=SecretStr(""))
+    alchemy_rpc_url: SecretStr = Field(default=SecretStr(""))
+    telegram_bot_token: SecretStr = Field(default=SecretStr(""))
+    telegram_chat_id: str = ""
+
+    # Storage
+    db_path: Path = Path("data/catalyst_scanner.sqlite")
+
+    # Core age & market cap bounds
+    min_token_age_minutes: float = 90.0
+    min_market_cap_usd: float = 1800.0
+    ingest_max_market_cap_usd: float = 22000.0
+    alert_max_market_cap_usd: float = 20000.0
+    min_liquidity_usd: float = 1000.0
+
+    # Dormancy & silence-gap gates
+    same_day_min_silence_minutes: float = 35.0
+    older_min_silence_minutes: float = 120.0
+    min_meaningful_swap_usd: float = 5.0
+    cluster_max_gap_seconds: float = 180.0
+    same_day_prior_hour_max_vol_usd: float = 500.0
+    older_prior_day_max_vol_usd: float = 600.0
+
+    # Holder & contract safety
+    max_dev_balance_pct: float = 30.0
+    max_top_holders_pct: float = 65.0
+
+    # Catalyst keyword burst engine
+    catalyst_window_seconds: float = 90.0
+    catalyst_baseline_seconds: float = 3600.0
+    catalyst_min_unique_mints: int = 4
+    catalyst_min_burst_multiple: float = 3.0
+    catalyst_active_ttl_seconds: float = 600.0
+
+    # Watchlist & ignition rules
+    watch_max_candidates: int = 80
+    watch_ttl_seconds: float = 240.0
+    watch_catalyst_ttl_seconds: float = 360.0
+    watch_poll_interval_sec: float = 3.0
+    min_organic_buyers: int = 3
+    min_organic_buyers_with_catalyst: int = 2
+    min_buy_volume_5m_usd: float = 300.0
+    min_buy_volume_with_catalyst_usd: float = 250.0
+    min_buy_skew: float = 0.65
+    min_watch_mcap_expansion: float = 1.05
+    min_alert_score: float = 45.0
+    alert_cooldown_seconds: int = 3600
+
+    # Rate limits & Birdeye Lite CU governor (2.40M / 30d < 2.50M cap)
+    jupiter_max_rps: float = 7.0
+    jupiter_concurrency: int = 4
+    birdeye_max_rps: float = 8.0
+    birdeye_concurrency: int = 3
+    birdeye_daily_cu_budget: int = 80000
+    birdeye_screener_daily_cu: int = 50000
+    birdeye_turbo_daily_cu: int = 15000
+    birdeye_txs_daily_cu: int = 15000
+    birdeye_cruise_interval_sec: float = 180.0
+    birdeye_turbo_interval_sec: float = 20.0
+    birdeye_turbo_duration_sec: float = 80.0
+    birdeye_ws_enabled: bool = False
+
+    # Auxiliary zero-CU discovery cadences
+    jupiter_recent_interval_sec: float = 15.0
+    aux_discovery_interval_sec: float = 20.0
+
+    @classmethod
+    def from_env(cls, env_file: Path | str | None = None) -> ScannerConfig:
+        if env_file is not None:
+            load_dotenv(dotenv_path=env_file, override=False)
+        else:
+            load_dotenv(override=False)
+
+        revival_chat = os.environ.get("REVIVAL_TELEGRAM_CHAT_ID", "").strip()
+        default_chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+        chat_id = revival_chat or default_chat
+
+        return cls(
+            jupiter_api_key=SecretStr(os.environ.get("JUPITER_API_KEY", "").strip()),
+            birdeye_api_key=SecretStr(os.environ.get("BIRDEYE_API_KEY", "").strip()),
+            alchemy_rpc_url=SecretStr(os.environ.get("ALCHEMY_RPC_URL", "").strip()),
+            telegram_bot_token=SecretStr(os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()),
+            telegram_chat_id=chat_id,
+            db_path=Path(os.environ.get("CATALYST_DB_PATH", "data/catalyst_scanner.sqlite")),
+            min_token_age_minutes=_env_float("MIN_TOKEN_AGE_MINUTES", 90.0),
+            min_market_cap_usd=_env_float("MIN_MARKET_CAP_USD", 1800.0),
+            ingest_max_market_cap_usd=_env_float("INGEST_MAX_MARKET_CAP_USD", 22000.0),
+            alert_max_market_cap_usd=_env_float("ALERT_MAX_MARKET_CAP_USD", 20000.0),
+            min_liquidity_usd=_env_float("MIN_LIQUIDITY_USD", 1000.0),
+            same_day_min_silence_minutes=_env_float("SAME_DAY_MIN_SILENCE_MINUTES", 35.0),
+            older_min_silence_minutes=_env_float("OLDER_MIN_SILENCE_MINUTES", 120.0),
+            min_meaningful_swap_usd=_env_float("MIN_MEANINGFUL_SWAP_USD", 5.0),
+            min_organic_buyers=_env_int("MIN_ORGANIC_BUYERS", 3),
+            min_organic_buyers_with_catalyst=_env_int("MIN_ORGANIC_BUYERS_WITH_CATALYST", 2),
+            min_buy_volume_5m_usd=_env_float("MIN_BUY_VOLUME_5M_USD", 300.0),
+            min_buy_volume_with_catalyst_usd=_env_float("MIN_BUY_VOLUME_WITH_CATALYST_USD", 250.0),
+            min_buy_skew=_env_float("MIN_BUY_SKEW", 0.65),
+            min_watch_mcap_expansion=_env_float("MIN_WATCH_MCAP_EXPANSION", 1.05),
+            alert_cooldown_seconds=_env_int("ALERT_COOLDOWN_SECONDS", 3600),
+            birdeye_daily_cu_budget=_env_int("BIRDEYE_DAILY_CU_BUDGET", 80000),
+            birdeye_screener_daily_cu=_env_int("BIRDEYE_SCREENER_DAILY_CU", 50000),
+            birdeye_turbo_daily_cu=_env_int("BIRDEYE_TURBO_DAILY_CU", 15000),
+            birdeye_txs_daily_cu=_env_int("BIRDEYE_TXS_DAILY_CU", 15000),
+            birdeye_cruise_interval_sec=_env_float("BIRDEYE_CRUISE_INTERVAL_SEC", 180.0),
+            birdeye_turbo_interval_sec=_env_float("BIRDEYE_TURBO_INTERVAL_SEC", 20.0),
+            birdeye_ws_enabled=_env_bool("BIRDEYE_WS_ENABLED", False),
+        )
+
+    def has_birdeye(self) -> bool:
+        return bool(self.birdeye_api_key.get_secret_value())
+
+    def has_jupiter(self) -> bool:
+        return bool(self.jupiter_api_key.get_secret_value())
+
+    def has_alchemy(self) -> bool:
+        val = self.alchemy_rpc_url.get_secret_value()
+        return bool(val and "your-key" not in val and "[REDACTED]" not in val)
+
+    def has_telegram(self) -> bool:
+        return bool(self.telegram_bot_token.get_secret_value() and self.telegram_chat_id)

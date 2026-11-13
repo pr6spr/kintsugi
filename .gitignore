@@ -1,0 +1,28 @@
+# Secrets & credentials (STRICT)
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.json.secret
+
+# Runtime & databases
+data/
+logs/
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+
+# Python & tooling
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+.agents/

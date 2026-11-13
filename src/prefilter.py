@@ -1,0 +1,113 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+import time
+
+from src.config import ScannerConfig
+from src.models import TokenSnapshot
+from src.state import StateStore
+
+
+@dataclass(slots=True)
+class PrefilterVerdict:
+    passed: bool
+    reason: str
+    age_minutes: float = 0.0
+    is_proactive_dormant: bool = False
+
+
+def evaluate_prefilter(
+    snap: TokenSnapshot,
+    cfg: ScannerConfig,
+    store: StateStore,
+    now_ts: float | None = None,
+    proactive_catalyst: bool = False,
+) -> PrefilterVerdict:
+    """
+    Evaluates Age >= 90m, Market Cap ($1.8k-$22k), Contract/Holder sanity, and
+    Age-Split Dormancy Ratio (distinguishing real revivals from bleeding rugs).
+    """
+    now = now_ts if now_ts is not None else time.time()
+
+    age_min = snap.age_minutes(now)
+    if age_min is None:
+        return PrefilterVerdict(False, "missing_created_at")
+
+    if age_min < cfg.min_token_age_minutes:
+        if snap.created_at_ts is not None:
+            store.mark_young_fast(snap.mint, snap.created_at_ts, cfg.min_token_age_minutes)
+        return PrefilterVerdict(False, "too_young", age_minutes=age_min)
+
+    if snap.mcap < cfg.min_market_cap_usd:
+        return PrefilterVerdict(False, "mcap_below_floor", age_minutes=age_min)
+
+    if snap.mcap > cfg.ingest_max_market_cap_usd:
+        return PrefilterVerdict(False, "mcap_above_ceiling", age_minutes=age_min)
+
+    # Bonding curves before graduation may report liquidity=0 transiently while still liquid;
+    # migrated/AMM pools must meet min_liquidity_usd.
+    is_ungraduated_curve = bool(snap.launchpad and not snap.graduated_pool)
+    if not is_ungraduated_curve and snap.liquidity < cfg.min_liquidity_usd:
+        return PrefilterVerdict(False, "insufficient_liquidity", age_minutes=age_min)
+
+    # Contract & holder trap checks
+    if not snap.mint_authority_disabled or not snap.freeze_authority_disabled:
+        return PrefilterVerdict(False, "unsafe_authorities", age_minutes=age_min)
+
+    if snap.dev_balance_pct > cfg.max_dev_balance_pct:
+        return PrefilterVerdict(False, "high_dev_balance", age_minutes=age_min)
+
+    if snap.top_holders_pct > cfg.max_top_holders_pct and not is_ungraduated_curve:
+        return PrefilterVerdict(False, "concentrated_holders", age_minutes=age_min)
+
+    is_same_day = age_min < 1440.0  # < 24 hours
+
+    # Special path: Proactive OG match caught via keyword burst BEFORE human bidding starts
+    if proactive_catalyst and snap.vol_5m < 100.0:
+        if is_same_day:
+            prior_55m = max(0.0, snap.vol_1h - snap.vol_5m)
+            if prior_55m <= cfg.same_day_prior_hour_max_vol_usd:
+                return PrefilterVerdict(
+                    True, "proactive_sameday_dormant", age_minutes=age_min, is_proactive_dormant=True
+                )
+            return PrefilterVerdict(False, "sameday_not_quiet", age_minutes=age_min)
+        else:
+            prior_23h = max(0.0, snap.vol_24h - snap.vol_1h)
+            if prior_23h <= cfg.older_prior_day_max_vol_usd:
+                return PrefilterVerdict(
+                    True, "proactive_older_dormant", age_minutes=age_min, is_proactive_dormant=True
+                )
+            return PrefilterVerdict(False, "older_not_quiet", age_minutes=age_min)
+
+    # Active wakeup path: must show positive orderflow, never a bleeding rug
+    if snap.vol_5m <= 0.0:
+        return PrefilterVerdict(False, "zero_5m_volume", age_minutes=age_min)
+
+    if snap.buy_skew_5m < 0.58:
+        return PrefilterVerdict(False, "weak_buy_skew", age_minutes=age_min)
+
+    if is_same_day:
+        # Same-Day Lore (<24h): ignore 24h launch volume, check minutes -60..-5 quietness
+        prior_55m = max(0.0, snap.vol_1h - snap.vol_5m)
+        ratio_1h = snap.vol_5m / (snap.vol_1h + 1.0)
+        quiet_prior_hour = (
+            prior_55m <= cfg.same_day_prior_hour_max_vol_usd or ratio_1h >= 0.75
+        )
+        if not quiet_prior_hour:
+            return PrefilterVerdict(False, "sameday_active_chop_or_bleed", age_minutes=age_min)
+        if snap.price_change_5m < 5.0:
+            return PrefilterVerdict(False, "sameday_weak_price_impulse", age_minutes=age_min)
+        return PrefilterVerdict(True, "sameday_wakeup_candidate", age_minutes=age_min)
+
+    # Multi-Day / Multi-Month / Multi-Year OG (>=24h)
+    prior_23h = max(0.0, snap.vol_24h - snap.vol_1h)
+    ratio_24h = snap.vol_5m / (snap.vol_24h + 1.0)
+    quiet_prior_day = (
+        prior_23h <= cfg.older_prior_day_max_vol_usd or ratio_24h >= 0.65
+    )
+    if not quiet_prior_day:
+        return PrefilterVerdict(False, "older_active_chop_or_bleed", age_minutes=age_min)
+    if snap.price_change_5m < 3.0 or snap.price_change_1h < -35.0:
+        return PrefilterVerdict(False, "older_negative_momentum", age_minutes=age_min)
+
+    return PrefilterVerdict(True, "older_wakeup_candidate", age_minutes=age_min)
