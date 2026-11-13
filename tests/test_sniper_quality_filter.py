@@ -72,7 +72,7 @@ async def test_sniper_mode_filters_noise_logs_shadow_counterfactuals_and_confirm
             False,
             None,
         ),
-        # b) Parabolic +205% 1-candle bundler blowoff (HOPE / OZZY pattern)
+        # b) Parabolic +265% 1-candle bundler blowoff (> +220% ceiling)
         (
             TokenSnapshot(
                 mint="BlowoffMint",
@@ -88,7 +88,7 @@ async def test_sniper_mode_filters_noise_logs_shadow_counterfactuals_and_confirm
                 buy_vol_5m=1600.0,
                 sell_vol_5m=200.0,
                 num_organic_buyers_5m=8,
-                price_change_5m=205.0,
+                price_change_5m=265.0,
             ),
             False,
             None,
@@ -476,7 +476,7 @@ async def test_canonical_og_dominance_and_wash_bot_deployer_guards(
     await watcher.poll_once(now_ts=t0 + 46.0)  # Confirms 16s hold -> dispatches!
     assert dispatched == ["CanonicalOg_1"]
 
-    # 3) Bot Deployer Factory (devMints=31,344, devMig=260) & Wash-Bot Churn -> MUST suppress!
+    # 3) Bot Deployer Factory (dev holds 3.5% > 0.5%) & Wash-Bot Churn -> MUST suppress!
     bot_farm = TokenSnapshot(
         mint="SerialBotFactoryMint",
         symbol="LEAP",
@@ -492,6 +492,7 @@ async def test_canonical_og_dominance_and_wash_bot_deployer_guards(
         sell_vol_5m=300.0,
         num_organic_buyers_5m=7,
         price_change_5m=44.0,
+        dev_balance_pct=3.5,
         dev_mints=31344,
         dev_migrations=260,
     )
@@ -531,6 +532,243 @@ async def test_canonical_og_dominance_and_wash_bot_deployer_guards(
 
     await disc.close()
     await og_finder.close()
+    await jup.close()
+    await be.close()
+    await rpc.close()
+    await store.close()
+
+
+@pytest.mark.asyncio
+async def test_v4_fixes_longuro_self_disarm_fading_hold_nicki_inflow_and_organic_score(
+    tmp_path: Path,
+) -> None:
+    from src.scoring.revival_score import compute_revival_score
+
+    # 1) HEALTH (14 buyers, +$660 net buy, +37.1% 5m, 65 holders, 120m silence) clears 64 in v4!
+    health_bd = compute_revival_score(
+        silence_minutes=120.0,
+        organic_buyers_5m=14,
+        buy_skew_5m=937.0 / (937.0 + 277.0),
+        catalyst_echo=False,
+        mcap_usd=8928.0,
+        net_buy_5m_usd=660.0,
+        holder_count=65,
+        price_change_5m=37.1,
+    )
+    assert health_bd.total_score >= 64.0
+    assert health_bd.velocity_pts >= 10.0
+
+    db_file = tmp_path / "v4_fixes.sqlite"
+    cfg = ScannerConfig(db_path=db_file)
+    assert cfg.sniper_confirm_hold_min_ratio == 0.98
+    assert cfg.sniper_max_price_change_5m_pct == 220.0
+
+    store = StateStore(db_file)
+    await store.open()
+
+    gate = AsyncRateGate(4, 20.0)
+    jup = JupiterClient(SecretStr(""), gate)
+    be = BirdeyeClient(SecretStr(""), gate, BirdeyeCuGovernor(store))
+    rpc = SolanaRpcFallback(SecretStr(""), gate)
+    cat = CatalystDetector(cfg, store)
+
+    dispatched: list[str] = []
+
+    async def on_alert(
+        wc: WatchedCandidate, _s: TokenSnapshot, _b: RevivalScoreBreakdown
+    ) -> bool:
+        dispatched.append(wc.mint)
+        return True
+
+    watcher = RevivalWatcher(cfg, store, jup, be, rpc, cat, on_alert=on_alert)
+    t0 = 1_800_300_000.0
+
+    # 2) LONGURO pattern: arms at $4,351 (+86% 5m), then rips to $11,200 (+245% 5m) during 15s hold!
+    #    Must NEVER self-disarm on parabolic_blowoff_5m or $10k cap (since <= $14.5k armed cap)!
+    longuro_arm = TokenSnapshot(
+        mint="LonguroMint",
+        symbol="LONGURO",
+        name="Stoic Elephant",
+        mcap=4351.0,
+        liquidity=3900.0,
+        usd_price=0.000004351,
+        created_at_ts=t0 - 3 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=22,
+        vol_5m=780.0,
+        buy_vol_5m=700.0,
+        sell_vol_5m=80.0,
+        num_organic_buyers_5m=6,
+        price_change_5m=86.0,
+        dev_balance_pct=0.0,
+        dev_mints=97,
+        dev_migrations=0,  # 0% dev & >6h old -> exempted from bot_deployer_farm!
+    )
+    await watcher.enroll_candidate(
+        longuro_arm,
+        age_minutes=4320.0,
+        source_tag="catalyst:longuro",
+        forced_keyword="longuro",
+        forced_burst_count=4,
+        og_rank=3,
+        now_ts=t0,
+    )
+
+    # 3) Squirrel/buck -3% hold fade ($6,758 -> $6,555 = 0.97x < 0.98x) -> MUST disarm & suppress!
+    fading_arm = TokenSnapshot(
+        mint="FadingHoldMint",
+        symbol="FADE",
+        name="Fading Hold",
+        mcap=6758.0,
+        liquidity=5100.0,
+        usd_price=0.000006758,
+        created_at_ts=t0 - 5 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=310,
+        vol_5m=760.0,
+        buy_vol_5m=680.0,
+        sell_vol_5m=80.0,
+        num_organic_buyers_5m=7,
+        price_change_5m=38.0,
+    )
+    await watcher.enroll_candidate(
+        fading_arm,
+        age_minutes=7200.0,
+        source_tag="catalyst:fade",
+        forced_keyword="fade",
+        forced_burst_count=4,
+        og_rank=1,
+        now_ts=t0,
+    )
+
+    # 4) NICKI zero-sell Organic stair-step ($613 buy / $0 sell = 100% skew, +$613 net >= $600) -> arms!
+    nicki_arm = TokenSnapshot(
+        mint="NickiZeroSellMint",
+        symbol="NICKI",
+        name="Zero Sell Stairstep",
+        mcap=6910.0,
+        liquidity=5400.0,
+        usd_price=0.00000691,
+        created_at_ts=t0 - 19 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=586,
+        vol_5m=613.0,
+        buy_vol_5m=613.0,
+        sell_vol_5m=0.0,
+        num_organic_buyers_5m=5,
+        price_change_5m=24.0,
+        dev_balance_pct=0.0,
+        dev_mints=898,  # 0% dev & 19d old -> exempted!
+    )
+    await watcher.enroll_candidate(nicki_arm, age_minutes=27360.0, now_ts=t0)
+
+    # 5) Fresh <6h factory mint (age=150m < 360m, dev_mints=1200) -> STILL blocked even at 0% dev!
+    fresh_slop = TokenSnapshot(
+        mint="FreshBotSlopMint",
+        symbol="SLOP",
+        name="Fresh Slop",
+        mcap=4800.0,
+        liquidity=3900.0,
+        usd_price=0.0000048,
+        created_at_ts=t0 - 150 * 60.0,
+        launchpad="pump.fun",
+        holder_count=95,
+        vol_5m=1200.0,
+        buy_vol_5m=1050.0,
+        sell_vol_5m=150.0,
+        num_organic_buyers_5m=7,
+        price_change_5m=45.0,
+        dev_balance_pct=0.0,
+        dev_mints=1200,
+    )
+    await watcher.enroll_candidate(fresh_slop, age_minutes=150.0, now_ts=t0)
+
+    assert dispatched == []  # Longuro, FadingHold, Nicki armed; FreshSlop blocked!
+
+    # Poll 16s later:
+    #  - Longuro accelerated to $11,200 (+245% 5m) -> MUST dispatch!
+    #  - FadingHold faded -3.0% to $6,555 -> MUST fail >=0.98x hold!
+    #  - Nicki stepped up to $7,150 -> MUST dispatch!
+    longuro_rip = TokenSnapshot(
+        mint="LonguroMint",
+        symbol="LONGURO",
+        name="Stoic Elephant",
+        mcap=11200.0,
+        liquidity=7800.0,
+        usd_price=0.0000112,
+        created_at_ts=t0 - 3 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=34,
+        vol_5m=2400.0,
+        buy_vol_5m=2250.0,
+        sell_vol_5m=150.0,
+        num_organic_buyers_5m=11,
+        price_change_5m=245.0,
+        dev_balance_pct=0.0,
+        dev_mints=97,
+    )
+    fading_after = TokenSnapshot(
+        mint="FadingHoldMint",
+        symbol="FADE",
+        name="Fading Hold",
+        mcap=6555.0,  # 0.970x < 0.980x!
+        liquidity=4950.0,
+        usd_price=0.000006555,
+        created_at_ts=t0 - 5 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=309,
+        vol_5m=780.0,
+        buy_vol_5m=680.0,
+        sell_vol_5m=100.0,
+        num_organic_buyers_5m=7,
+        price_change_5m=34.0,
+    )
+    nicki_after = TokenSnapshot(
+        mint="NickiZeroSellMint",
+        symbol="NICKI",
+        name="Zero Sell Stairstep",
+        mcap=7150.0,
+        liquidity=5550.0,
+        usd_price=0.00000715,
+        created_at_ts=t0 - 19 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=588,
+        vol_5m=690.0,
+        buy_vol_5m=690.0,
+        sell_vol_5m=0.0,
+        num_organic_buyers_5m=6,
+        price_change_5m=28.0,
+        dev_balance_pct=0.0,
+        dev_mints=898,
+    )
+
+    async def fake_by_mints(_m: list[str]) -> dict[str, TokenSnapshot]:
+        return {
+            "LonguroMint": longuro_rip,
+            "FadingHoldMint": fading_after,
+            "NickiZeroSellMint": nicki_after,
+        }
+
+    jup.get_by_mints = fake_by_mints  # type: ignore[method-assign]
+    await watcher.poll_once(now_ts=t0 + 16.0)
+
+    assert set(dispatched) == {"LonguroMint", "NickiZeroSellMint"}
+
+    assert store._db is not None
+    async with store._db.execute(
+        "SELECT mint, score_version, dispatched, suppressed_reason, velocity_pts FROM alert_call_log"
+    ) as cur:
+        log_rows = {r[0]: r for r in await cur.fetchall()}
+
+    assert log_rows["LonguroMint"][1] == "v4"
+    assert log_rows["LonguroMint"][2] == 1
+    assert log_rows["LonguroMint"][4] > 0.0
+    assert log_rows["NickiZeroSellMint"][2] == 1
+    assert log_rows["FadingHoldMint"][2] == 0
+    assert log_rows["FadingHoldMint"][3] == "failed_hold_confirmation"
+    assert log_rows["FreshBotSlopMint"][2] == 0
+    assert log_rows["FreshBotSlopMint"][3] == "bot_deployer_farm"
+
     await jup.close()
     await be.close()
     await rpc.close()

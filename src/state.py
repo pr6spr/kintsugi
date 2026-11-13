@@ -103,6 +103,7 @@ class StateStore:
                 buyers_pts REAL,
                 skew_pts REAL,
                 inflow_pts REAL,
+                velocity_pts REAL,
                 mcap_pts REAL,
                 catalyst_pts REAL,
                 community_pts REAL,
@@ -170,6 +171,10 @@ class StateStore:
         if "dev_mints" not in call_cols:
             await self._db.execute(
                 "ALTER TABLE alert_call_log ADD COLUMN dev_mints INTEGER;"
+            )
+        if "velocity_pts" not in call_cols:
+            await self._db.execute(
+                "ALTER TABLE alert_call_log ADD COLUMN velocity_pts REAL;"
             )
         # One-time idempotent backfill of pre-existing alert_locks into append-only alert_call_log
         async with self._db.execute("SELECT COUNT(*) FROM alert_call_log;") as cur:
@@ -408,7 +413,7 @@ class StateStore:
             INSERT INTO alert_call_log (
                 mint, symbol, name, alerted_at, score_version,
                 total_score, conviction_label,
-                dormancy_pts, buyers_pts, skew_pts, inflow_pts, mcap_pts, catalyst_pts, community_pts,
+                dormancy_pts, buyers_pts, skew_pts, inflow_pts, velocity_pts, mcap_pts, catalyst_pts, community_pts,
                 mcap_usd, watch_entry_mcap, usd_price, liquidity_usd,
                 age_minutes, silence_minutes, effective_buyers_5m,
                 buy_vol_5m, sell_vol_5m, net_buy_5m, buy_skew_5m,
@@ -419,7 +424,7 @@ class StateStore:
             ) VALUES (
                 ?, ?, ?, ?, ?,
                 ?, ?,
-                ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?,
                 ?, ?, ?,
                 ?, ?, ?, ?,
@@ -441,6 +446,7 @@ class StateStore:
                 breakdown.buyers_pts,
                 breakdown.skew_pts,
                 breakdown.inflow_pts,
+                breakdown.velocity_pts,
                 breakdown.mcap_pts,
                 breakdown.catalyst_pts,
                 breakdown.community_pts,

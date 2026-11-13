@@ -113,11 +113,17 @@ class ScannerConfig(BaseModel):
     sniper_max_solo_dev_mints: int = 50
     sniper_max_relayer_dev_mints: int = 10000
     sniper_min_relayer_grad_rate: float = 0.025
+    sniper_bot_farm_max_dev_pct: float = 0.5
+    sniper_bot_farm_min_abandoned_age_min: float = 360.0
+    sniper_zero_sell_min_skew: float = 0.90
+    sniper_zero_sell_min_net_inflow_organic_usd: float = 600.0
     sniper_max_txs_per_trader_5m: float = 5.5
     sniper_min_price_change_5m_pct: float = 12.0
-    sniper_max_price_change_5m_pct: float = 95.0
+    sniper_max_price_change_5m_pct: float = 220.0
     sniper_min_mcap_expansion: float = 1.12
     sniper_confirm_hold_seconds: float = 15.0
+    sniper_confirm_hold_min_ratio: float = 0.98
+    sniper_armed_max_mcap_usd: float = 14500.0
     sniper_min_alert_score: float = 64.0
 
     # Rate limits & Birdeye Lite CU governor (2.40M / 30d < 2.50M cap)
@@ -231,11 +237,17 @@ class ScannerConfig(BaseModel):
             sniper_max_solo_dev_mints=_env_int("SNIPER_MAX_SOLO_DEV_MINTS", 50),
             sniper_max_relayer_dev_mints=_env_int("SNIPER_MAX_RELAYER_DEV_MINTS", 10000),
             sniper_min_relayer_grad_rate=_env_float("SNIPER_MIN_RELAYER_GRAD_RATE", 0.025),
+            sniper_bot_farm_max_dev_pct=_env_float("SNIPER_BOT_FARM_MAX_DEV_PCT", 0.5),
+            sniper_bot_farm_min_abandoned_age_min=_env_float("SNIPER_BOT_FARM_MIN_ABANDONED_AGE_MIN", 360.0),
+            sniper_zero_sell_min_skew=_env_float("SNIPER_ZERO_SELL_MIN_SKEW", 0.90),
+            sniper_zero_sell_min_net_inflow_organic_usd=_env_float("SNIPER_ZERO_SELL_MIN_NET_INFLOW_ORGANIC_USD", 600.0),
             sniper_max_txs_per_trader_5m=_env_float("SNIPER_MAX_TXS_PER_TRADER_5M", 5.5),
             sniper_min_price_change_5m_pct=_env_float("SNIPER_MIN_PRICE_CHANGE_5M_PCT", 12.0),
-            sniper_max_price_change_5m_pct=_env_float("SNIPER_MAX_PRICE_CHANGE_5M_PCT", 95.0),
+            sniper_max_price_change_5m_pct=_env_float("SNIPER_MAX_PRICE_CHANGE_5M_PCT", 220.0),
             sniper_min_mcap_expansion=_env_float("SNIPER_MIN_MCAP_EXPANSION", 1.12),
             sniper_confirm_hold_seconds=_env_float("SNIPER_CONFIRM_HOLD_SECONDS", 15.0),
+            sniper_confirm_hold_min_ratio=_env_float("SNIPER_CONFIRM_HOLD_MIN_RATIO", 0.98),
+            sniper_armed_max_mcap_usd=_env_float("SNIPER_ARMED_MAX_MCAP_USD", 14500.0),
             sniper_min_alert_score=_env_float("SNIPER_MIN_ALERT_SCORE", 64.0),
             birdeye_daily_cu_budget=_env_int("BIRDEYE_DAILY_CU_BUDGET", 80000),
             birdeye_screener_daily_cu=_env_int("BIRDEYE_SCREENER_DAILY_CU", 55000),
