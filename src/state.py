@@ -18,6 +18,7 @@ class StateStore:
 
         # Hot O(1) in-memory caches
         self._young_mints: dict[str, float] = {}      # mint -> eligible_at_ts
+        self._dirty_young: dict[str, tuple[float, float]] = {}  # mint -> (created_at, eligible_at)
         self._rejected_mints: dict[str, float] = {}   # mint -> expires_at_ts
         self._alert_locks: dict[str, float] = {}      # mint -> cooldown_until_ts
         self._cu_cache: dict[str, dict[str, int]] = {}  # utc_date -> {bucket: cu}
@@ -62,6 +63,7 @@ class StateStore:
 
     async def close(self) -> None:
         if self._db is not None:
+            await self.flush_young_mints()
             await self._db.close()
             self._db = None
 
@@ -133,7 +135,26 @@ class StateStore:
     def mark_young_fast(self, mint: str, created_at: float, min_age_minutes: float) -> float:
         eligible_at = created_at + min_age_minutes * 60.0
         self._young_mints[mint] = eligible_at
+        self._dirty_young[mint] = (created_at, eligible_at)
         return eligible_at
+
+    async def flush_young_mints(self) -> None:
+        if not self._dirty_young or self._db is None:
+            return
+        batch = [
+            (mint, created_at, eligible_at)
+            for mint, (created_at, eligible_at) in self._dirty_young.items()
+        ]
+        self._dirty_young.clear()
+        await self._db.executemany(
+            """
+            INSERT INTO young_mints (mint, created_at, eligible_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(mint) DO UPDATE SET eligible_at = excluded.eligible_at
+            """,
+            batch,
+        )
+        await self._db.commit()
 
     async def record_young(
         self, mint: str, created_at: float, min_age_minutes: float
@@ -250,6 +271,7 @@ class StateStore:
 
     async def prune_expired(self, now_ts: float | None = None) -> None:
         now = now_ts if now_ts is not None else time.time()
+        await self.flush_young_mints()
         self._young_mints = {m: t for m, t in self._young_mints.items() if t > now}
         self._rejected_mints = {m: t for m, t in self._rejected_mints.items() if t > now}
         self._alert_locks = {m: t for m, t in self._alert_locks.items() if t > now}
