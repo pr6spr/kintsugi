@@ -22,10 +22,12 @@ def evaluate_prefilter(
     store: StateStore,
     now_ts: float | None = None,
     proactive_catalyst: bool = False,
+    has_catalyst: bool = False,
 ) -> PrefilterVerdict:
     """
     Evaluates Age >= 90m, Market Cap ($1.8k-$22k), Contract/Holder sanity, and
-    Age-Split Dormancy Ratio (distinguishing real revivals from bleeding rugs).
+    Age-Split + Multi-Wave Dormancy Ratio (catching both deep-sleep OGs and OGs
+    flatlined after an earlier intraday wave, while rejecting bleeding rugs).
     """
     now = now_ts if now_ts is not None else time.time()
 
@@ -61,23 +63,25 @@ def evaluate_prefilter(
         return PrefilterVerdict(False, "concentrated_holders", age_minutes=age_min)
 
     is_same_day = age_min < 1440.0  # < 24 hours
+    prior_55m = max(0.0, snap.vol_1h - snap.vol_5m)
 
-    # Special path: Proactive OG match caught via keyword burst BEFORE human bidding starts
-    if proactive_catalyst and snap.vol_5m < 100.0:
-        if is_same_day:
-            prior_55m = max(0.0, snap.vol_1h - snap.vol_5m)
-            if prior_55m <= cfg.same_day_prior_hour_max_vol_usd:
-                return PrefilterVerdict(
-                    True, "proactive_sameday_dormant", age_minutes=age_min, is_proactive_dormant=True
-                )
-            return PrefilterVerdict(False, "sameday_not_quiet", age_minutes=age_min)
-        else:
-            prior_23h = max(0.0, snap.vol_24h - snap.vol_1h)
-            if prior_23h <= cfg.older_prior_day_max_vol_usd:
-                return PrefilterVerdict(
-                    True, "proactive_older_dormant", age_minutes=age_min, is_proactive_dormant=True
-                )
-            return PrefilterVerdict(False, "older_not_quiet", age_minutes=age_min)
+    # Special path: Proactive OG match caught via keyword burst BEFORE human bidding starts.
+    # Allows multi-day OGs that had an earlier wave >1h ago as long as the past 55m was quiet!
+    if proactive_catalyst and snap.vol_5m < 150.0:
+        if prior_55m <= cfg.same_day_prior_hour_max_vol_usd and snap.price_change_1h > -45.0:
+            label = (
+                "proactive_sameday_dormant"
+                if is_same_day
+                else "proactive_older_dormant"
+            )
+            return PrefilterVerdict(
+                True, label, age_minutes=age_min, is_proactive_dormant=True
+            )
+        return PrefilterVerdict(
+            False,
+            "sameday_not_quiet" if is_same_day else "older_not_quiet",
+            age_minutes=age_min,
+        )
 
     # Active wakeup path: must show positive orderflow, never a bleeding rug
     if snap.vol_5m <= 0.0:
@@ -86,28 +90,33 @@ def evaluate_prefilter(
     if snap.buy_skew_5m < 0.58:
         return PrefilterVerdict(False, "weak_buy_skew", age_minutes=age_min)
 
+    ratio_1h = snap.vol_5m / (snap.vol_1h + 1.0)
+    quiet_prior_hour = (
+        prior_55m <= cfg.same_day_prior_hour_max_vol_usd or ratio_1h >= 0.75
+    )
+    catalyst_flag = proactive_catalyst or has_catalyst
+
     if is_same_day:
         # Same-Day Lore (<24h): ignore 24h launch volume, check minutes -60..-5 quietness
-        prior_55m = max(0.0, snap.vol_1h - snap.vol_5m)
-        ratio_1h = snap.vol_5m / (snap.vol_1h + 1.0)
-        quiet_prior_hour = (
-            prior_55m <= cfg.same_day_prior_hour_max_vol_usd or ratio_1h >= 0.75
-        )
         if not quiet_prior_hour:
             return PrefilterVerdict(False, "sameday_active_chop_or_bleed", age_minutes=age_min)
-        if snap.price_change_5m < 5.0:
+        min_5m_chg = 2.5 if catalyst_flag else 5.0
+        if snap.price_change_5m < min_5m_chg:
             return PrefilterVerdict(False, "sameday_weak_price_impulse", age_minutes=age_min)
         return PrefilterVerdict(True, "sameday_wakeup_candidate", age_minutes=age_min)
 
-    # Multi-Day / Multi-Month / Multi-Year OG (>=24h)
+    # Multi-Day / Multi-Month / Multi-Year OG (>=24h):
+    # Pass EITHER classic 24h deep-sleep OR multi-wave dormancy (quiet prior hour after an earlier wave)
     prior_23h = max(0.0, snap.vol_24h - snap.vol_1h)
     ratio_24h = snap.vol_5m / (snap.vol_24h + 1.0)
     quiet_prior_day = (
         prior_23h <= cfg.older_prior_day_max_vol_usd or ratio_24h >= 0.65
     )
-    if not quiet_prior_day:
+    if not (quiet_prior_day or quiet_prior_hour):
         return PrefilterVerdict(False, "older_active_chop_or_bleed", age_minutes=age_min)
-    if snap.price_change_5m < 3.0 or snap.price_change_1h < -35.0:
+
+    min_older_5m_chg = 2.0 if catalyst_flag else 3.0
+    if snap.price_change_5m < min_older_5m_chg or snap.price_change_1h < -35.0:
         return PrefilterVerdict(False, "older_negative_momentum", age_minutes=age_min)
 
     return PrefilterVerdict(True, "older_wakeup_candidate", age_minutes=age_min)

@@ -57,6 +57,8 @@ async def _start_health_server(
                     {
                         "status": "ready" if is_ready else "starting",
                         "watching": watcher.active_count,
+                        "watching_hot": watcher.hot_count(),
+                        "watching_warm": watcher.warm_count(),
                         "birdeye_enabled": birdeye.enabled,
                     }
                 ).encode("utf-8")
@@ -67,6 +69,8 @@ async def _start_health_server(
                         "status": "ok",
                         "ready": ready_evt.is_set(),
                         "watching": watcher.active_count,
+                        "watching_hot": watcher.hot_count(),
+                        "watching_warm": watcher.warm_count(),
                         "birdeye_enabled": birdeye.enabled,
                     }
                 ).encode("utf-8")
@@ -145,6 +149,8 @@ async def run_scanner(cfg: ScannerConfig, dry_run: bool = False, duration_sec: f
         catalyst_detector=catalyst,
         on_alert=notifier.send_revival_alert,
     )
+    await watcher.hydrate_from_store()
+
     discovery = DiscoveryEngine(
         config=cfg,
         store=store,
@@ -172,10 +178,11 @@ async def run_scanner(cfg: ScannerConfig, dry_run: bool = False, duration_sec: f
     )
 
     logger.info(
-        "Starting Solana Catalyst Revival Scanner | dry_run=%s | min_age=%.0fm | max_mc=$%.0f | birdeye=%s | alchemy_fallback=%s | health_port=%s",
+        "Starting Solana Catalyst Revival Scanner | dry_run=%s | min_age=%.0fm | max_mc=$%.0f | watch_ttl=%.0fh | birdeye=%s | alchemy_fallback=%s | health_port=%s",
         dry_run,
         cfg.min_token_age_minutes,
         cfg.alert_max_market_cap_usd,
+        cfg.watch_ttl_seconds / 3600.0,
         "enabled" if birdeye.enabled else "waiting_for_key (auto-hotloads .env)",
         "enabled" if rpc_fallback.enabled else "disabled",
         "off" if dry_run else cfg.health_port,
@@ -255,8 +262,10 @@ async def run_scanner(cfg: ScannerConfig, dry_run: bool = False, duration_sec: f
                 cu_snap = await cu_governor.snapshot()
                 active_kws = list(catalyst.active_keywords().keys())
                 logger.info(
-                    "HEARTBEAT | watching=%d | active_catalysts=%s | birdeye_cu_today=%d/%d (scr=%d turbo=%d txs=%d)",
+                    "HEARTBEAT | watching=%d (hot=%d warm=%d) | active_catalysts=%s | birdeye_cu_today=%d/%d (scr=%d turbo=%d txs=%d)",
                     watcher.active_count,
+                    watcher.hot_count(),
+                    watcher.warm_count(),
                     active_kws or "none",
                     cu_snap["total"],
                     cu_snap["cap"],

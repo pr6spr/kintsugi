@@ -1,0 +1,437 @@
+from __future__ import annotations
+
+from pathlib import Path
+import httpx
+from pydantic import SecretStr
+import pytest
+
+from src.catalyst_detector import CatalystDetector
+from src.clients.birdeye import BirdeyeClient
+from src.clients.jupiter import JupiterClient
+from src.clients.og_finder import OgFinder, matches_catalyst_lore
+from src.clients.rpc_fallback import SolanaRpcFallback
+from src.config import ScannerConfig
+from src.models import SwapEvent, TokenSnapshot, WatchedCandidate
+from src.prefilter import evaluate_prefilter
+from src.rate_limit import AsyncRateGate, BirdeyeCuGovernor
+from src.scoring.revival_score import RevivalScoreBreakdown
+from src.state import StateStore
+from src.telegram import build_alert_html
+from src.watcher import RevivalWatcher
+
+
+def test_matches_catalyst_lore_handles_symbol_only_and_unicode_names() -> None:
+    # Exact symbol match even when name is different ($Sakura / 'Baby Punch')
+    matched, exact = matches_catalyst_lore("Sakura", "Baby Punch", "sakura")
+    assert matched is True
+    assert exact is True
+
+    # Kanji symbol with English name ('桜' / 'Sakura')
+    matched2, exact2 = matches_catalyst_lore("桜", "Sakura", "sakura")
+    assert matched2 is True
+    assert exact2 is True
+
+    # Whole-word lore match in multi-word name
+    matched3, exact3 = matches_catalyst_lore("CHAN", "Sakura Chan", "sakura")
+    assert matched3 is True
+    assert exact3 is False
+
+    # Substring collision must NOT match
+    matched4, _ = matches_catalyst_lore("SKJ", "Sakurajima Volcano", "sakura")
+    assert matched4 is False
+
+
+@pytest.mark.asyncio
+async def test_og_finder_unions_sources_and_ranks_oldest_first(tmp_path: Path) -> None:
+    now = 1_763_033_330.0
+    store = StateStore(tmp_path / "og.sqlite")
+    await store.open()
+
+    mint_6mo = "95qFrPBHPxXt6moOldSakuraMint11111111111111"
+    mint_3d = "5qJndMjxRtK6W8WPBbLeJ7WfvBAw1cmhpxR5Zs7epump"
+    mint_recent = "FbJjTLLFX13URecentSakuraMint22222222222222"
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        if host == "api.dexscreener.com":
+            return httpx.Response(
+                200,
+                json={
+                    "pairs": [
+                        {
+                            "chainId": "solana",
+                            "dexId": "pumpfun",
+                            "pairCreatedAt": int((now - 90.2 * 3600) * 1000),
+                            "liquidity": {"usd": 3200.0},
+                            "baseToken": {
+                                "address": mint_3d,
+                                "symbol": "Sakura",
+                                "name": "Baby Punch",
+                            },
+                            "quoteToken": {
+                                "address": "So11111111111111111111111111111111111111112",
+                                "symbol": "SOL",
+                                "name": "Wrapped SOL",
+                            },
+                        }
+                    ]
+                },
+            )
+        if host == "api.geckoterminal.com":
+            page = request.url.params.get("page", "1")
+            if page != "1":
+                return httpx.Response(200, json={"data": [], "included": []})
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "attributes": {
+                                "name": "SAKURA / SOL",
+                                "pool_created_at": "2026-05-10T12:00:00Z",
+                                "reserve_in_usd": "4100.0",
+                            },
+                            "relationships": {
+                                "base_token": {"data": {"id": f"solana_{mint_6mo}"}},
+                                "dex": {"data": {"id": "pump-fun"}},
+                            },
+                        }
+                    ],
+                    "included": [
+                        {
+                            "id": f"solana_{mint_6mo}",
+                            "type": "token",
+                            "attributes": {"symbol": "SAKURA", "name": "サクラ"},
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(mock_handler)
+    http_client = httpx.AsyncClient(transport=transport)
+    gate = AsyncRateGate(4, 20.0)
+    jup = JupiterClient(SecretStr("test"), gate, http_client=http_client)
+
+    snap_recent = TokenSnapshot(
+        mint=mint_recent,
+        symbol="Sakura",
+        name="サクラ",
+        mcap=2260.0,
+        liquidity=2200.0,
+        usd_price=0.0000022,
+        created_at_ts=now - 178 * 60.0,
+        launchpad="pump.fun",
+    )
+    snap_3d = TokenSnapshot(
+        mint=mint_3d,
+        symbol="Sakura",
+        name="Baby Punch",
+        mcap=2850.0,
+        liquidity=3200.0,
+        usd_price=0.0000028,
+        created_at_ts=now - 90.0 * 3600.0,
+        launchpad="pump.fun",
+    )
+    snap_6mo = TokenSnapshot(
+        mint=mint_6mo,
+        symbol="SAKURA",
+        name="サクラ",
+        mcap=2480.0,
+        liquidity=4100.0,
+        usd_price=0.0000025,
+        created_at_ts=now - 180 * 86400.0,
+        launchpad="pump.fun",
+    )
+
+    # Simulate Jupiter keyword search returning ONLY the recent 3h coin (the exact real-world bias!)
+    async def fake_search_keyword(_kw: str) -> list[TokenSnapshot]:
+        return [snap_recent]
+
+    async def fake_get_by_mints(mints: list[str]) -> dict[str, TokenSnapshot]:
+        table = {mint_3d: snap_3d, mint_6mo: snap_6mo, mint_recent: snap_recent}
+        return {m: table[m] for m in mints if m in table}
+
+    jup.search_keyword = fake_search_keyword  # type: ignore[method-assign]
+    jup.get_by_mints = fake_get_by_mints  # type: ignore[method-assign]
+
+    finder = OgFinder(
+        jupiter=jup,
+        store=store,
+        http_client=http_client,
+        dex_gate=gate,
+        gecko_gate=gate,
+    )
+    ogs = await finder.find_ogs("sakura", now_ts=now)
+
+    assert [c.snapshot.mint for c in ogs] == [mint_6mo, mint_3d, mint_recent]
+    assert [c.og_rank for c in ogs] == [1, 2, 3]
+    # DexScreener's 90.2h timestamp is earlier than Jupiter's 90.0h timestamp -> preserved!
+    assert abs((now - ogs[1].snapshot.created_at_ts) - 90.2 * 3600.0) < 2.0  # type: ignore[operator]
+
+    await http_client.aclose()
+    await store.close()
+
+
+@pytest.mark.asyncio
+async def test_multi_wave_og_sakura_passes_prefilter_and_alerts_via_tape_buyers(
+    tmp_path: Path,
+) -> None:
+    """
+    Regression test for 5qJndMjxRtK6W8WPBbLeJ7WfvBAw1cmhpxR5Zs7epump:
+      - 3.8d old OG had an earlier wave 5h ago (vol_24h=$16,629), quiet prior hour (vol_1h=$186).
+      - Enrolled lazily at 14:28:51 with 0 Birdeye CUs.
+      - At 14:29:32, 4 buyers bid $315 (MC $2,850 -> $4,100), Jupiter `num_organic_buyers_5m=0`
+        while `num_traders_5m=4`, and Birdeye tape confirms 28.3m silence + 4 unique buyers!
+    """
+    cfg = ScannerConfig(db_path=tmp_path / "sakura.sqlite")
+    store = StateStore(cfg.db_path)
+    await store.open()
+
+    now = 1_763_033_330.0
+    mint = "5qJndMjxRtK6W8WPBbLeJ7WfvBAw1cmhpxR5Zs7epump"
+
+    dormant_snap = TokenSnapshot(
+        mint=mint,
+        symbol="Sakura",
+        name="Baby Punch",
+        mcap=2850.0,
+        liquidity=3100.0,
+        usd_price=0.00000285,
+        created_at_ts=now - 5410 * 60.0,
+        launchpad="pump.fun",
+        vol_5m=0.0,
+        vol_1h=186.0,
+        vol_6h=16400.0,
+        vol_24h=16629.0,
+        price_change_1h=-4.0,
+    )
+
+    verdict = evaluate_prefilter(
+        dormant_snap, cfg, store, now_ts=now, proactive_catalyst=True, has_catalyst=True
+    )
+    assert verdict.passed is True
+    assert verdict.reason == "proactive_older_dormant"
+    assert verdict.is_proactive_dormant is True
+
+    gov = BirdeyeCuGovernor(store)
+    gate = AsyncRateGate(4, 20.0)
+    jup = JupiterClient(SecretStr("test"), gate)
+    be = BirdeyeClient(SecretStr("test_be"), gate, gov)
+    rpc = SolanaRpcFallback(SecretStr(""), gate)
+    cat = CatalystDetector(cfg, store)
+
+    tape_calls = 0
+
+    async def fake_get_recent_swaps(_mint: str, limit: int = 30) -> tuple[list[SwapEvent], bool]:
+        nonlocal tape_calls
+        tape_calls += 1
+        t_wake = now + 40.0
+        return (
+            [
+                SwapEvent("b1", t_wake - 1.0, 82.0, "buy", "Wallet1"),
+                SwapEvent("b2", t_wake - 2.0, 79.0, "buy", "Wallet2"),
+                SwapEvent("b3", t_wake - 4.0, 75.0, "buy", "Wallet3"),
+                SwapEvent("b4", t_wake - 5.0, 79.0, "buy", "Wallet4"),
+                # Prior trade 28.3 minutes before wakeup cluster!
+                SwapEvent("p1", t_wake - 28.3 * 60.0, 12.66, "buy", "OldBuyer"),
+            ],
+            True,
+        )
+
+    be.get_recent_swaps = fake_get_recent_swaps  # type: ignore[method-assign]
+
+    alerts: list[tuple[WatchedCandidate, RevivalScoreBreakdown]] = []
+
+    async def on_alert(
+        wc: WatchedCandidate, snap: TokenSnapshot, score: RevivalScoreBreakdown
+    ) -> bool:
+        html_msg = build_alert_html(wc, snap, score)
+        assert "OG #7" in html_msg
+        alerts.append((wc, score))
+        return True
+
+    watcher = RevivalWatcher(cfg, store, jup, be, rpc, cat, on_alert=on_alert)
+    ok = await watcher.enroll_candidate(
+        snap=dormant_snap,
+        age_minutes=verdict.age_minutes,
+        source_tag="catalyst:sakura",
+        is_proactive_dormant=True,
+        forced_keyword="sakura",
+        forced_burst_count=4,
+        og_rank=7,
+        now_ts=now,
+    )
+    assert ok is True
+    # Zero Birdeye swap calls spent while unbid!
+    assert tape_calls == 0
+
+    # 42s later: 4 wallets bid $315, Jupiter `num_organic_buyers_5m` lags at 0 while `num_traders_5m=4`
+    waking_snap = TokenSnapshot(
+        mint=mint,
+        symbol="Sakura",
+        name="Baby Punch",
+        mcap=4100.0,
+        liquidity=3900.0,
+        usd_price=0.0000041,
+        created_at_ts=now - 5410 * 60.0,
+        launchpad="pump.fun",
+        vol_5m=315.0,
+        buy_vol_5m=315.0,
+        sell_vol_5m=0.0,
+        vol_1h=501.0,
+        vol_6h=16715.0,
+        vol_24h=16944.0,
+        num_buys_5m=4,
+        num_traders_5m=4,
+        num_organic_buyers_5m=0,
+        price_change_5m=43.8,
+    )
+
+    async def fake_get_by_mints(_mints: list[str]) -> dict[str, TokenSnapshot]:
+        return {mint: waking_snap}
+
+    jup.get_by_mints = fake_get_by_mints  # type: ignore[method-assign]
+
+    fired = await watcher.poll_once(now_ts=now + 42.0)
+    assert fired == 1
+    assert tape_calls == 1
+    assert len(alerts) == 1
+    assert alerts[0][0].og_rank == 7
+    assert abs(alerts[0][0].silence_minutes - 28.2) < 0.3
+
+    await jup.close()
+    await be.close()
+    await rpc.close()
+    await store.close()
+
+
+@pytest.mark.asyncio
+async def test_48h_two_tier_watchlist_hot_warm_promotion_and_sqlite_persistence(
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "persist.sqlite"
+    cfg = ScannerConfig(db_path=db_file)
+    assert cfg.watch_ttl_seconds == 48.0 * 3600.0
+
+    store = StateStore(db_file)
+    await store.open()
+
+    gov = BirdeyeCuGovernor(store)
+    gate = AsyncRateGate(4, 20.0)
+    jup = JupiterClient(SecretStr(""), gate)
+    be = BirdeyeClient(SecretStr(""), gate, gov)
+    rpc = SolanaRpcFallback(SecretStr(""), gate)
+    cat = CatalystDetector(cfg, store)
+
+    alerted: list[str] = []
+
+    async def on_alert(
+        wc: WatchedCandidate, _snap: TokenSnapshot, _score: RevivalScoreBreakdown
+    ) -> bool:
+        alerted.append(wc.mint)
+        return True
+
+    watcher = RevivalWatcher(cfg, store, jup, be, rpc, cat, on_alert=on_alert)
+    t0 = 1_763_100_000.0
+    mint = "Persistent48hOgMint11111111111111111111111"
+
+    idle_snap = TokenSnapshot(
+        mint=mint,
+        symbol="GHOST",
+        name="Dormant Ghost",
+        mcap=2400.0,
+        liquidity=2500.0,
+        usd_price=0.0000024,
+        created_at_ts=t0 - 10 * 86400.0,
+        launchpad="pump.fun",
+    )
+
+    await watcher.enroll_candidate(
+        snap=idle_snap,
+        age_minutes=14400.0,
+        source_tag="catalyst:ghost",
+        is_proactive_dormant=True,
+        forced_keyword="ghost",
+        forced_burst_count=4,
+        og_rank=1,
+        now_ts=t0,
+    )
+    assert watcher.hot_count(t0) == 1
+    assert watcher.warm_count(t0) == 0
+
+    # Simulate service restart 20 minutes later (past 15m Hot window -> now in Warm Tier!)
+    await store.close()
+
+    store2 = StateStore(db_file)
+    await store2.open()
+    watcher2 = RevivalWatcher(cfg, store2, jup, be, rpc, cat, on_alert=on_alert)
+    t_20m = t0 + 20 * 60.0
+    restored = await watcher2.hydrate_from_store(now_ts=t_20m)
+    assert restored == 1
+    assert watcher2.hot_count(t_20m) == 0
+    assert watcher2.warm_count(t_20m) == 1
+
+    polled_calls = 0
+    current_snap = idle_snap
+
+    async def fake_get_by_mints(_mints: list[str]) -> dict[str, TokenSnapshot]:
+        nonlocal polled_calls
+        polled_calls += 1
+        return {mint: current_snap}
+
+    jup.get_by_mints = fake_get_by_mints  # type: ignore[method-assign]
+
+    # First Warm poll runs immediately since _last_warm_poll_ts == 0
+    await watcher2.poll_once(now_ts=t_20m)
+    assert polled_calls == 1
+
+    # 3 seconds later: Warm candidate is NOT re-polled yet (saves credits!)
+    await watcher2.poll_once(now_ts=t_20m + 3.0)
+    assert polled_calls == 1
+
+    # 26 hours later (< 48h TTL!): scout buy ($60 vol_5m) hits on Warm poll -> promotes back to Hot Tier!
+    t_26h = t0 + 26 * 3600.0
+    current_snap = TokenSnapshot(
+        mint=mint,
+        symbol="GHOST",
+        name="Dormant Ghost",
+        mcap=2650.0,
+        liquidity=2600.0,
+        usd_price=0.00000265,
+        created_at_ts=t0 - 10 * 86400.0,
+        launchpad="pump.fun",
+        vol_5m=60.0,
+        buy_vol_5m=60.0,
+        num_organic_buyers_5m=1,
+        price_change_5m=10.4,
+    )
+    await watcher2.poll_once(now_ts=t_26h)
+    assert watcher2.hot_count(t_26h) == 1
+    assert watcher2.warm_count(t_26h) == 0
+
+    # 3 seconds later (now in 3s Hot Tier!): full wakeup hits -> alerts immediately!
+    current_snap = TokenSnapshot(
+        mint=mint,
+        symbol="GHOST",
+        name="Dormant Ghost",
+        mcap=5400.0,
+        liquidity=4900.0,
+        usd_price=0.0000054,
+        created_at_ts=t0 - 10 * 86400.0,
+        launchpad="pump.fun",
+        vol_5m=420.0,
+        buy_vol_5m=390.0,
+        sell_vol_5m=30.0,
+        num_organic_buyers_5m=3,
+        price_change_5m=125.0,
+    )
+    fired = await watcher2.poll_once(now_ts=t_26h + 3.0)
+    assert fired == 1
+    assert alerted == [mint]
+    assert watcher2.active_count == 0
+
+    await jup.close()
+    await be.close()
+    await rpc.close()
+    await store2.close()

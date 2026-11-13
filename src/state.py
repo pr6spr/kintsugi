@@ -4,12 +4,15 @@ import time
 from pathlib import Path
 import aiosqlite
 
+from src.models import WatchedCandidate
+
 
 class StateStore:
     """
     Persistent SQLite WAL store + O(1) synchronous in-memory caches.
     Guarantees zero race conditions on alert deduplication by claiming memory locks
-    synchronously BEFORE any async network dispatch.
+    synchronously BEFORE any async network dispatch, and persists the 48h watchlist
+    across restarts and deployments.
     """
 
     def __init__(self, db_path: Path | str) -> None:
@@ -55,6 +58,25 @@ class StateStore:
                 bucket TEXT NOT NULL,
                 used_cu INTEGER NOT NULL,
                 PRIMARY KEY (utc_date, bucket)
+            );
+            CREATE TABLE IF NOT EXISTS watched_candidates (
+                mint TEXT PRIMARY KEY,
+                symbol TEXT NOT NULL,
+                name TEXT NOT NULL,
+                created_at_ts REAL,
+                age_minutes REAL NOT NULL,
+                enrolled_at REAL NOT NULL,
+                expires_at REAL NOT NULL,
+                hot_until_ts REAL NOT NULL,
+                entry_mcap REAL NOT NULL,
+                silence_minutes REAL NOT NULL,
+                tape_unique_buyers INTEGER NOT NULL DEFAULT 0,
+                catalyst_echo INTEGER NOT NULL DEFAULT 0,
+                matched_keyword TEXT,
+                catalyst_mint_count INTEGER NOT NULL DEFAULT 0,
+                source_tag TEXT NOT NULL DEFAULT 'screener',
+                og_rank INTEGER,
+                peak_organic_buyers INTEGER NOT NULL DEFAULT 0
             );
             """
         )
@@ -235,6 +257,114 @@ class StateStore:
             )
             await self._db.commit()
 
+    # --- Persistent 48h Watchlist ---
+
+    async def upsert_watched_candidate(self, wc: WatchedCandidate) -> None:
+        if self._db is None:
+            return
+        await self._db.execute(
+            """
+            INSERT INTO watched_candidates (
+                mint, symbol, name, created_at_ts, age_minutes,
+                enrolled_at, expires_at, hot_until_ts, entry_mcap,
+                silence_minutes, tape_unique_buyers, catalyst_echo,
+                matched_keyword, catalyst_mint_count, source_tag,
+                og_rank, peak_organic_buyers
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(mint) DO UPDATE SET
+                symbol = excluded.symbol,
+                name = excluded.name,
+                created_at_ts = COALESCE(excluded.created_at_ts, watched_candidates.created_at_ts),
+                age_minutes = excluded.age_minutes,
+                expires_at = excluded.expires_at,
+                hot_until_ts = excluded.hot_until_ts,
+                entry_mcap = excluded.entry_mcap,
+                silence_minutes = excluded.silence_minutes,
+                tape_unique_buyers = excluded.tape_unique_buyers,
+                catalyst_echo = excluded.catalyst_echo,
+                matched_keyword = excluded.matched_keyword,
+                catalyst_mint_count = excluded.catalyst_mint_count,
+                source_tag = excluded.source_tag,
+                og_rank = COALESCE(excluded.og_rank, watched_candidates.og_rank),
+                peak_organic_buyers = excluded.peak_organic_buyers
+            """,
+            (
+                wc.mint,
+                wc.symbol,
+                wc.name,
+                wc.created_at_ts,
+                wc.age_minutes,
+                wc.enrolled_at,
+                wc.expires_at,
+                wc.hot_until_ts,
+                wc.entry_mcap,
+                wc.silence_minutes,
+                wc.tape_unique_buyers,
+                1 if wc.catalyst_echo else 0,
+                wc.matched_keyword,
+                wc.catalyst_mint_count,
+                wc.source_tag,
+                wc.og_rank,
+                wc.peak_organic_buyers,
+            ),
+        )
+        await self._db.commit()
+
+    async def remove_watched_candidate(self, mint: str) -> None:
+        if self._db is None:
+            return
+        await self._db.execute(
+            "DELETE FROM watched_candidates WHERE mint = ?", (mint,)
+        )
+        await self._db.commit()
+
+    async def load_watched_candidates(
+        self, now_ts: float | None = None
+    ) -> list[WatchedCandidate]:
+        if self._db is None:
+            return []
+        now = now_ts if now_ts is not None else time.time()
+        out: list[WatchedCandidate] = []
+        async with self._db.execute(
+            """
+            SELECT
+                mint, symbol, name, created_at_ts, age_minutes,
+                enrolled_at, expires_at, hot_until_ts, entry_mcap,
+                silence_minutes, tape_unique_buyers, catalyst_echo,
+                matched_keyword, catalyst_mint_count, source_tag,
+                og_rank, peak_organic_buyers
+            FROM watched_candidates
+            WHERE expires_at > ?
+            """,
+            (now,),
+        ) as cur:
+            async for row in cur:
+                mint = str(row[0])
+                if self.is_on_cooldown(mint, now):
+                    continue
+                out.append(
+                    WatchedCandidate(
+                        mint=mint,
+                        symbol=str(row[1]),
+                        name=str(row[2]),
+                        created_at_ts=float(row[3]) if row[3] is not None else None,
+                        age_minutes=float(row[4]),
+                        enrolled_at=float(row[5]),
+                        expires_at=float(row[6]),
+                        hot_until_ts=float(row[7]),
+                        entry_mcap=float(row[8]),
+                        silence_minutes=float(row[9]),
+                        tape_unique_buyers=int(row[10]),
+                        catalyst_echo=bool(row[11]),
+                        matched_keyword=str(row[12]) if row[12] else None,
+                        catalyst_mint_count=int(row[13]),
+                        source_tag=str(row[14]),
+                        og_rank=int(row[15]) if row[15] is not None else None,
+                        peak_organic_buyers=int(row[16]),
+                    )
+                )
+        return out
+
     # --- Birdeye CU Ledger ---
 
     async def get_daily_cu_usage(self, utc_date: str) -> dict[str, int]:
@@ -278,4 +408,5 @@ class StateStore:
         if self._db is not None:
             await self._db.execute("DELETE FROM young_mints WHERE eligible_at <= ?", (now,))
             await self._db.execute("DELETE FROM rejected_mints WHERE expires_at <= ?", (now,))
+            await self._db.execute("DELETE FROM watched_candidates WHERE expires_at <= ?", (now,))
             await self._db.commit()

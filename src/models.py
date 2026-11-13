@@ -92,10 +92,23 @@ class WatchedCandidate:
     expires_at: float
     entry_mcap: float
     silence_minutes: float
+    hot_until_ts: float = 0.0
+    created_at_ts: float | None = None
     tape_unique_buyers: int = 0
     catalyst_echo: bool = False
     matched_keyword: str | None = None
     catalyst_mint_count: int = 0
     source_tag: str = "screener"
+    og_rank: int | None = None
     peak_organic_buyers: int = 0
+    last_tape_check_ts: float = 0.0
     last_snapshot: TokenSnapshot | None = field(default=None, repr=False)
+
+    def is_hot(self, now_ts: float) -> bool:
+        return now_ts < self.hot_until_ts
+
+    def current_age_minutes(self, now_ts: float) -> float:
+        if self.created_at_ts is not None and self.created_at_ts > 0:
+            return max(self.age_minutes, (now_ts - self.created_at_ts) / 60.0)
+        elapsed_min = max(0.0, (now_ts - self.enrolled_at) / 60.0)
+        return self.age_minutes + elapsed_min

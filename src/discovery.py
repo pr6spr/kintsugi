@@ -4,9 +4,10 @@ import logging
 import time
 import httpx
 
-from src.catalyst_detector import CatalystDetector
+from src.catalyst_detector import CatalystDetector, extract_keywords
 from src.clients.birdeye import BirdeyeClient
 from src.clients.jupiter import JupiterClient
+from src.clients.og_finder import OgFinder
 from src.config import ScannerConfig
 from src.models import TokenSnapshot
 from src.prefilter import evaluate_prefilter
@@ -20,7 +21,8 @@ logger = logging.getLogger(__name__)
 class DiscoveryEngine:
     """
     Coordinates all discovery channels into Prefilter -> RevivalWatcher:
-    1) Proactive OG Keyword Hunter (triggered immediately by CatalystDetector)
+    1) Multi-Source Proactive OG Hunter (`OgFinder`: DexScreener + Jupiter + GeckoTerminal)
+       triggered by CatalystDetector keyword bursts AND $100k+ breakout runners!
     2) Adaptive Birdeye /defi/v3/token/list (180s cruise / 20s turbo on catalyst burst)
     3) Zero-CU Fast Sweeps (Jupiter 5m organic/trending + GeckoTerminal 5m Solana pools)
     """
@@ -28,6 +30,7 @@ class DiscoveryEngine:
     GECKO_TRENDING_URL = (
         "https://api.geckoterminal.com/api/v2/networks/solana/trending_pools"
     )
+    RUNNER_OG_COOLDOWN_SEC = 1800.0
 
     def __init__(
         self,
@@ -38,6 +41,7 @@ class DiscoveryEngine:
         catalyst: CatalystDetector,
         watcher: RevivalWatcher,
         http_client: httpx.AsyncClient | None = None,
+        og_finder: OgFinder | None = None,
     ) -> None:
         self._cfg = config
         self._store = store
@@ -47,23 +51,40 @@ class DiscoveryEngine:
         self._watcher = watcher
         self._owns_client = http_client is None
         self._http = http_client or httpx.AsyncClient(timeout=10.0)
+        self._dex_gate = AsyncRateGate(max_concurrency=2, max_rps=1.5)
         self._gecko_gate = AsyncRateGate(max_concurrency=2, max_rps=0.4)
+        self._og_finder = og_finder or OgFinder(
+            jupiter=jupiter,
+            store=store,
+            http_client=self._http,
+            dex_gate=self._dex_gate,
+            gecko_gate=self._gecko_gate,
+            min_age_minutes=config.min_token_age_minutes,
+        )
         self._birdeye_sort_toggle = False
         self._jup_cat_idx = 0
+        self._runner_og_searched: dict[str, float] = {}
 
     async def close(self) -> None:
         if self._owns_client:
             await self._http.aclose()
 
-    async def handle_proactive_keyword_burst(self, keyword: str, burst_count: int) -> int:
+    async def handle_proactive_keyword_burst(
+        self,
+        keyword: str,
+        burst_count: int,
+        source_prefix: str = "catalyst",
+    ) -> int:
         """
-        Proactively searches Jupiter for all existing dormant >=90m, <=$22k tokens matching
-        the bursting slop keyword, enrolling valid dormant OGs into 3s watch immediately.
+        Proactively searches DexScreener + Jupiter + GeckoTerminal via `OgFinder` for ALL
+        existing >=90m tokens matching `keyword`, ranked oldest-first (`og_rank = 1..N`),
+        enrolling every valid sub-$22k dormant/waking OG into the 48h watchlist.
         """
         now = time.time()
-        candidates = await self._jupiter.search_keyword(keyword)
+        og_candidates = await self._og_finder.find_ogs(keyword, now_ts=now)
         enrolled = 0
-        for snap in candidates:
+        for cand in og_candidates:
+            snap = cand.snapshot
             if self._store.should_skip_fast(snap.mint, now):
                 continue
             verdict = evaluate_prefilter(
@@ -72,26 +93,31 @@ class DiscoveryEngine:
                 self._store,
                 now_ts=now,
                 proactive_catalyst=True,
+                has_catalyst=True,
             )
             if not verdict.passed:
                 continue
             ok = await self._watcher.enroll_candidate(
                 snap=snap,
                 age_minutes=verdict.age_minutes,
-                source_tag=f"catalyst:{keyword}",
+                source_tag=f"{source_prefix}:{keyword}",
                 is_proactive_dormant=verdict.is_proactive_dormant,
                 forced_keyword=keyword,
                 forced_burst_count=burst_count,
+                og_rank=cand.og_rank,
                 now_ts=now,
             )
             if ok:
                 enrolled += 1
 
-        if enrolled > 0:
+        if og_candidates:
             logger.info(
-                "Proactive search for '%s' enrolled %d dormant OG candidate(s)",
+                "Proactive OG hunt for '%s' (%s) discovered %d chain OG(s), enrolled %d sub-$%.0fk candidate(s)",
                 keyword,
+                source_prefix,
+                len(og_candidates),
                 enrolled,
+                self._cfg.ingest_max_market_cap_usd / 1000.0,
             )
         return enrolled
 
@@ -113,8 +139,14 @@ class DiscoveryEngine:
         for snap in snapshots:
             if self._store.should_skip_fast(snap.mint, now_ts):
                 continue
+            has_cat, _, _ = self._catalyst.match_candidate(snap.symbol, snap.name, now_ts)
             verdict = evaluate_prefilter(
-                snap, self._cfg, self._store, now_ts=now_ts, proactive_catalyst=False
+                snap,
+                self._cfg,
+                self._store,
+                now_ts=now_ts,
+                proactive_catalyst=False,
+                has_catalyst=has_cat,
             )
             if not verdict.passed:
                 continue
@@ -156,11 +188,40 @@ class DiscoveryEngine:
         snaps = await self._jupiter.get_category_5m(category=cat, limit=100)
         enrolled = await self._process_snapshots(snaps, f"jup_{cat}_5m", now)
 
+        # Runner-Triggered OG Hunt: if a $100k+ coin is breaking out hard (+25% 5m, >=$25k 5m vol),
+        # proactively hunt & watch its dormant sub-$20k OGs even before 4 slop copies deploy!
+        enrolled += await self._hunt_ogs_for_breakout_runner(snaps, now)
+
         # Supplement with GeckoTerminal 5m Solana pools (free public endpoint)
         gecko_mints = await self._fetch_gecko_5m_mints()
         if gecko_mints:
             enrolled += await self.ingest_mints(gecko_mints, "gecko_5m")
         return enrolled
+
+    async def _hunt_ogs_for_breakout_runner(
+        self, snaps: list[TokenSnapshot], now_ts: float
+    ) -> int:
+        if len(self._runner_og_searched) > 2000:
+            cutoff = now_ts - self.RUNNER_OG_COOLDOWN_SEC
+            self._runner_og_searched = {
+                k: ts for k, ts in self._runner_og_searched.items() if ts >= cutoff
+            }
+
+        for snap in snaps:
+            if snap.mcap < 100_000.0 or snap.vol_5m < 25_000.0 or snap.price_change_5m < 25.0:
+                continue
+            sym_kws = extract_keywords(snap.symbol, "")
+            if not sym_kws:
+                continue
+            kw = next(iter(sym_kws))
+            last_ts = self._runner_og_searched.get(kw, 0.0)
+            if (now_ts - last_ts) < self.RUNNER_OG_COOLDOWN_SEC:
+                continue
+            self._runner_og_searched[kw] = now_ts
+            return await self.handle_proactive_keyword_burst(
+                kw, burst_count=0, source_prefix="runner_og"
+            )
+        return 0
 
     async def _fetch_gecko_5m_mints(self) -> list[str]:
         async with self._gecko_gate.acquire():

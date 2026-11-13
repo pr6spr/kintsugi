@@ -45,9 +45,11 @@ class ScannerConfig(BaseModel):
     alert_max_market_cap_usd: float = 20000.0
     min_liquidity_usd: float = 1000.0
 
-    # Dormancy & silence-gap gates
+    # Dormancy & silence-gap gates (including multi-wave OGs & active catalyst bursts)
     same_day_min_silence_minutes: float = 35.0
     older_min_silence_minutes: float = 120.0
+    multi_wave_min_silence_minutes: float = 45.0
+    catalyst_min_silence_minutes: float = 25.0
     min_meaningful_swap_usd: float = 5.0
     cluster_max_gap_seconds: float = 180.0
     same_day_prior_hour_max_vol_usd: float = 500.0
@@ -64,11 +66,15 @@ class ScannerConfig(BaseModel):
     catalyst_min_burst_multiple: float = 3.0
     catalyst_active_ttl_seconds: float = 600.0
 
-    # Watchlist & ignition rules
-    watch_max_candidates: int = 80
-    watch_ttl_seconds: float = 240.0
-    watch_catalyst_ttl_seconds: float = 360.0
+    # Two-Tier 48-hour persistent watchlist (Hot 3s -> Warm 30s) & ignition rules
+    watch_max_candidates: int = 800
+    watch_hot_max_candidates: int = 100
+    watch_hot_window_seconds: float = 900.0
+    watch_ttl_seconds: float = 48.0 * 3600.0
+    watch_catalyst_ttl_seconds: float = 48.0 * 3600.0
     watch_poll_interval_sec: float = 3.0
+    watch_warm_poll_interval_sec: float = 30.0
+    watch_evict_mcap_usd: float = 100000.0
     min_organic_buyers: int = 3
     min_organic_buyers_with_catalyst: int = 2
     min_buy_volume_5m_usd: float = 300.0
@@ -112,6 +118,9 @@ class ScannerConfig(BaseModel):
         default_chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
         chat_id = revival_chat or default_chat
 
+        ttl_hours = _env_float("WATCH_TTL_HOURS", 48.0)
+        default_ttl_sec = ttl_hours * 3600.0
+
         return cls(
             jupiter_api_key=SecretStr(os.environ.get("JUPITER_API_KEY", "").strip()),
             birdeye_api_key=SecretStr(os.environ.get("BIRDEYE_API_KEY", "").strip()),
@@ -126,7 +135,16 @@ class ScannerConfig(BaseModel):
             min_liquidity_usd=_env_float("MIN_LIQUIDITY_USD", 1000.0),
             same_day_min_silence_minutes=_env_float("SAME_DAY_MIN_SILENCE_MINUTES", 35.0),
             older_min_silence_minutes=_env_float("OLDER_MIN_SILENCE_MINUTES", 120.0),
+            multi_wave_min_silence_minutes=_env_float("MULTI_WAVE_MIN_SILENCE_MINUTES", 45.0),
+            catalyst_min_silence_minutes=_env_float("CATALYST_MIN_SILENCE_MINUTES", 25.0),
             min_meaningful_swap_usd=_env_float("MIN_MEANINGFUL_SWAP_USD", 5.0),
+            watch_max_candidates=_env_int("WATCH_MAX_CANDIDATES", 800),
+            watch_hot_max_candidates=_env_int("WATCH_HOT_MAX_CANDIDATES", 100),
+            watch_hot_window_seconds=_env_float("WATCH_HOT_WINDOW_SECONDS", 900.0),
+            watch_ttl_seconds=_env_float("WATCH_TTL_SECONDS", default_ttl_sec),
+            watch_catalyst_ttl_seconds=_env_float("WATCH_CATALYST_TTL_SECONDS", default_ttl_sec),
+            watch_poll_interval_sec=_env_float("WATCH_POLL_INTERVAL_SEC", 3.0),
+            watch_warm_poll_interval_sec=_env_float("WATCH_WARM_POLL_INTERVAL_SEC", 30.0),
             min_organic_buyers=_env_int("MIN_ORGANIC_BUYERS", 3),
             min_organic_buyers_with_catalyst=_env_int("MIN_ORGANIC_BUYERS_WITH_CATALYST", 2),
             min_buy_volume_5m_usd=_env_float("MIN_BUY_VOLUME_5M_USD", 300.0),

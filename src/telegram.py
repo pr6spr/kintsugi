@@ -36,6 +36,8 @@ def build_alert_html(
     age_str = format_duration_minutes(wc.age_minutes)
     flatline_str = format_duration_minutes(wc.silence_minutes)
     age_cohort = "Same-Day Lore" if wc.age_minutes < 1440.0 else "Dormant OG"
+    if wc.og_rank is not None:
+        age_cohort = f"{age_cohort} · OG #{wc.og_rank}"
 
     buyers = max(snap.num_organic_buyers_5m, wc.tape_unique_buyers)
     skew_pct = snap.buy_skew_5m * 100.0
@@ -58,9 +60,12 @@ def build_alert_html(
 
     if wc.catalyst_echo and wc.matched_keyword:
         kw_esc = html.escape(wc.matched_keyword.upper())
+        if wc.catalyst_mint_count > 0:
+            detail = f"{wc.catalyst_mint_count} new slops deployed in 90s"
+        else:
+            detail = "Breakout runner OG callback"
         lines.append(
-            f"<b>Catalyst Echo:</b> Keyword <code>{kw_esc}</code> "
-            f"({wc.catalyst_mint_count} new slops deployed in 90s)"
+            f"<b>Catalyst Echo:</b> Keyword <code>{kw_esc}</code> ({detail})"
         )
 
     lines.extend(
