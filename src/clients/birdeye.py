@@ -58,7 +58,7 @@ class BirdeyeClient:
         min_mcap: float,
         max_mcap: float,
         min_liquidity: float,
-        sort_by: str = "v5mUSD",
+        sort_by: str = "volume_5m_usd",
         limit: int = 50,
         bucket: str = "screener",
     ) -> list[str]:
@@ -90,14 +90,6 @@ class BirdeyeClient:
                     params=params,
                     headers=self._headers(),
                 )
-                if resp.status_code == 400 and sort_by == "v5mUSD":
-                    # Fallback if Birdeye v3 uses v1hUSD on a given account config
-                    params["sort_by"] = "v1hUSD"
-                    resp = await self._client.get(
-                        f"{self.BASE_URL}/defi/v3/token/list",
-                        params=params,
-                        headers=self._headers(),
-                    )
                 if resp.status_code == 429:
                     logger.warning("Birdeye 429 rate limit on /defi/v3/token/list")
                     return []

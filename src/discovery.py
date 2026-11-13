@@ -135,7 +135,7 @@ class DiscoveryEngine:
         turbo = self._catalyst.is_turbo_active()
         bucket = "turbo" if turbo else "screener"
         self._birdeye_sort_toggle = not self._birdeye_sort_toggle
-        sort_by = "v5mUSD" if self._birdeye_sort_toggle else "trade_1h_count"
+        sort_by = "volume_5m_usd" if self._birdeye_sort_toggle else "trade_5m_count"
 
         mints = await self._birdeye.list_microcap_candidates(
             min_mcap=self._cfg.min_market_cap_usd,

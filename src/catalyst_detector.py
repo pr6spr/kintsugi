@@ -33,6 +33,10 @@ STOPWORDS: frozenset[str] = frozenset(
         "cto", "dev", "dex", "swap", "dao", "nft", "web3", "crypto", "chain",
         "labs", "protocol", "network", "finance", "defi", "capital", "fund",
         "test", "testing", "launch", "free", "buy", "sell", "hold", "hodl",
+        "sent", "send", "said", "says", "made", "make", "back", "good", "best",
+        "next", "time", "life", "year", "days", "today", "live", "post", "tweet",
+        "news", "play", "game", "world", "love", "like", "more", "most", "very",
+        "here", "what", "when", "where", "will", "have", "been", "into", "over",
     }
 )
 
