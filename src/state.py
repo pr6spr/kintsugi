@@ -77,7 +77,8 @@ class StateStore:
                 catalyst_mint_count INTEGER NOT NULL DEFAULT 0,
                 source_tag TEXT NOT NULL DEFAULT 'screener',
                 og_rank INTEGER,
-                peak_organic_buyers INTEGER NOT NULL DEFAULT 0
+                peak_organic_buyers INTEGER NOT NULL DEFAULT 0,
+                silence_verified INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS active_catalysts (
                 keyword TEXT PRIMARY KEY,
@@ -88,6 +89,23 @@ class StateStore:
             );
             """
         )
+        # Idempotent schema migration for pre-existing watched_candidates tables
+        cols: set[str] = set()
+        async with self._db.execute("PRAGMA table_info(watched_candidates);") as cur:
+            async for row in cur:
+                cols.add(str(row[1]))
+        if "silence_verified" not in cols:
+            await self._db.execute(
+                "ALTER TABLE watched_candidates ADD COLUMN silence_verified INTEGER NOT NULL DEFAULT 0;"
+            )
+            await self._db.execute(
+                """
+                UPDATE watched_candidates
+                SET silence_verified = 1
+                WHERE tape_unique_buyers > 0
+                   OR (source_tag NOT LIKE 'catalyst:%' AND source_tag NOT LIKE 'runner_og:%');
+                """
+            )
         await self._db.commit()
         await self._hydrate_caches(time.time())
 
@@ -277,8 +295,8 @@ class StateStore:
                 enrolled_at, expires_at, hot_until_ts, entry_mcap,
                 silence_minutes, tape_unique_buyers, catalyst_echo,
                 matched_keyword, catalyst_mint_count, source_tag,
-                og_rank, peak_organic_buyers
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                og_rank, peak_organic_buyers, silence_verified
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(mint) DO UPDATE SET
                 symbol = excluded.symbol,
                 name = excluded.name,
@@ -294,7 +312,8 @@ class StateStore:
                 catalyst_mint_count = excluded.catalyst_mint_count,
                 source_tag = excluded.source_tag,
                 og_rank = COALESCE(excluded.og_rank, watched_candidates.og_rank),
-                peak_organic_buyers = excluded.peak_organic_buyers
+                peak_organic_buyers = excluded.peak_organic_buyers,
+                silence_verified = excluded.silence_verified
             """,
             (
                 wc.mint,
@@ -314,6 +333,7 @@ class StateStore:
                 wc.source_tag,
                 wc.og_rank,
                 wc.peak_organic_buyers,
+                1 if wc.silence_verified else 0,
             ),
         )
         await self._db.commit()
@@ -350,6 +370,7 @@ class StateStore:
                 wc.source_tag,
                 wc.og_rank,
                 wc.peak_organic_buyers,
+                1 if wc.silence_verified else 0,
             )
             for wc in candidates
         ]
@@ -362,8 +383,8 @@ class StateStore:
                 enrolled_at, expires_at, hot_until_ts, entry_mcap,
                 silence_minutes, tape_unique_buyers, catalyst_echo,
                 matched_keyword, catalyst_mint_count, source_tag,
-                og_rank, peak_organic_buyers
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                og_rank, peak_organic_buyers, silence_verified
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(mint) DO UPDATE SET
                 symbol = excluded.symbol,
                 name = excluded.name,
@@ -379,7 +400,8 @@ class StateStore:
                 catalyst_mint_count = excluded.catalyst_mint_count,
                 source_tag = excluded.source_tag,
                 og_rank = COALESCE(excluded.og_rank, watched_candidates.og_rank),
-                peak_organic_buyers = excluded.peak_organic_buyers
+                peak_organic_buyers = excluded.peak_organic_buyers,
+                silence_verified = excluded.silence_verified
             """,
             rows,
         )
@@ -399,7 +421,7 @@ class StateStore:
                 enrolled_at, expires_at, hot_until_ts, entry_mcap,
                 silence_minutes, tape_unique_buyers, catalyst_echo,
                 matched_keyword, catalyst_mint_count, source_tag,
-                og_rank, peak_organic_buyers
+                og_rank, peak_organic_buyers, silence_verified
             FROM watched_candidates
             WHERE expires_at > ?
             """,
@@ -426,6 +448,7 @@ class StateStore:
                         source_tag=str(row[14]),
                         og_rank=int(row[15]) if row[15] is not None else None,
                         peak_organic_buyers=int(row[16]),
+                        silence_verified=bool(row[17]),
                     )
                 )
         return out

@@ -68,20 +68,24 @@ class ScannerConfig(BaseModel):
     catalyst_min_burst_multiple: float = 3.0
     catalyst_active_ttl_seconds: float = 600.0
 
-    # Two-Tier 48-hour persistent watchlist (Hot 3s -> Warm 30s) & ignition rules
+    # Two-Tier 48-hour persistent watchlist (Hot 3s -> Warm 12s) & ignition rules
     watch_max_candidates: int = 800
-    watch_hot_max_candidates: int = 100
+    watch_hot_max_candidates: int = 200
     watch_hot_window_seconds: float = 900.0
+    watch_proactive_idle_hot_seconds: float = 90.0
     watch_ttl_seconds: float = 48.0 * 3600.0
     watch_catalyst_ttl_seconds: float = 48.0 * 3600.0
     watch_poll_interval_sec: float = 3.0
-    watch_warm_poll_interval_sec: float = 30.0
+    watch_warm_poll_interval_sec: float = 12.0
     watch_evict_mcap_usd: float = 100000.0
     min_organic_buyers: int = 3
     min_organic_buyers_with_catalyst: int = 2
     min_buy_volume_5m_usd: float = 300.0
     min_buy_volume_with_catalyst_usd: float = 250.0
     min_buy_skew: float = 0.65
+    min_net_inflow_buy_skew: float = 0.56
+    min_net_inflow_5m_usd: float = 500.0
+    min_net_inflow_with_catalyst_usd: float = 350.0
     min_watch_mcap_expansion: float = 1.05
     min_alert_score: float = 45.0
     alert_cooldown_seconds: int = 3600
@@ -159,17 +163,21 @@ class ScannerConfig(BaseModel):
             catalyst_min_silence_minutes=_env_float("CATALYST_MIN_SILENCE_MINUTES", 25.0),
             min_meaningful_swap_usd=_env_float("MIN_MEANINGFUL_SWAP_USD", 5.0),
             watch_max_candidates=_env_int("WATCH_MAX_CANDIDATES", 800),
-            watch_hot_max_candidates=_env_int("WATCH_HOT_MAX_CANDIDATES", 100),
+            watch_hot_max_candidates=_env_int("WATCH_HOT_MAX_CANDIDATES", 200),
             watch_hot_window_seconds=_env_float("WATCH_HOT_WINDOW_SECONDS", 900.0),
+            watch_proactive_idle_hot_seconds=_env_float("WATCH_PROACTIVE_IDLE_HOT_SECONDS", 90.0),
             watch_ttl_seconds=_env_float("WATCH_TTL_SECONDS", default_ttl_sec),
             watch_catalyst_ttl_seconds=_env_float("WATCH_CATALYST_TTL_SECONDS", default_ttl_sec),
             watch_poll_interval_sec=_env_float("WATCH_POLL_INTERVAL_SEC", 3.0),
-            watch_warm_poll_interval_sec=_env_float("WATCH_WARM_POLL_INTERVAL_SEC", 30.0),
+            watch_warm_poll_interval_sec=_env_float("WATCH_WARM_POLL_INTERVAL_SEC", 12.0),
             min_organic_buyers=_env_int("MIN_ORGANIC_BUYERS", 3),
             min_organic_buyers_with_catalyst=_env_int("MIN_ORGANIC_BUYERS_WITH_CATALYST", 2),
             min_buy_volume_5m_usd=_env_float("MIN_BUY_VOLUME_5M_USD", 300.0),
             min_buy_volume_with_catalyst_usd=_env_float("MIN_BUY_VOLUME_WITH_CATALYST_USD", 250.0),
             min_buy_skew=_env_float("MIN_BUY_SKEW", 0.65),
+            min_net_inflow_buy_skew=_env_float("MIN_NET_INFLOW_BUY_SKEW", 0.56),
+            min_net_inflow_5m_usd=_env_float("MIN_NET_INFLOW_5M_USD", 500.0),
+            min_net_inflow_with_catalyst_usd=_env_float("MIN_NET_INFLOW_WITH_CATALYST_USD", 350.0),
             min_watch_mcap_expansion=_env_float("MIN_WATCH_MCAP_EXPANSION", 1.05),
             alert_cooldown_seconds=_env_int("ALERT_COOLDOWN_SECONDS", 3600),
             birdeye_daily_cu_budget=_env_int("BIRDEYE_DAILY_CU_BUDGET", 80000),

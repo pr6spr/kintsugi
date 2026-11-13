@@ -59,12 +59,15 @@ class BirdeyeClient:
         max_mcap: float,
         min_liquidity: float,
         sort_by: str = "volume_5m_usd",
-        limit: int = 50,
+        limit: int = 100,
         bucket: str = "screener",
+        max_recent_listing_time: int | None = None,
     ) -> list[str]:
         """
         Server-side bounded microcap query. Returns candidate mint addresses.
         Consumes 100 CUs from either 'screener' (cruise) or 'turbo' (catalyst burst) bucket.
+        Passing `max_recent_listing_time` filters out brand-new (<90m) Pump.fun launches
+        server-side so all 100 returned slots target >=90m microcaps down to ~$50 5m vol.
         """
         if not self.enabled:
             return []
@@ -82,6 +85,8 @@ class BirdeyeClient:
             "offset": 0,
             "limit": min(100, max(1, limit)),
         }
+        if max_recent_listing_time is not None:
+            params["max_recent_listing_time"] = int(max_recent_listing_time)
 
         async with self._gate.acquire():
             try:

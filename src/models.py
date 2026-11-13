@@ -101,6 +101,7 @@ class WatchedCandidate:
     source_tag: str = "screener"
     og_rank: int | None = None
     peak_organic_buyers: int = 0
+    silence_verified: bool = False
     last_tape_check_ts: float = 0.0
     last_snapshot: TokenSnapshot | None = field(default=None, repr=False)
 

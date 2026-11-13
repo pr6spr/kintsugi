@@ -93,6 +93,7 @@ def analyze_silence_gap(
     # Walk backward across the active wakeup cluster (trades < cluster_max_gap_seconds apart)
     cluster: list[SwapEvent] = [meaningful[0]]
     prior_swap: SwapEvent | None = None
+    prior_idx: int = -1
 
     for idx in range(1, len(meaningful)):
         prev_in_cluster = cluster[-1]
@@ -102,6 +103,7 @@ def analyze_silence_gap(
             cluster.append(cand)
         else:
             prior_swap = cand
+            prior_idx = idx
             break
 
     cluster_start_ts = cluster[-1].timestamp
@@ -120,6 +122,39 @@ def analyze_silence_gap(
         silence_min = max(required_min, 55.0 if age_minutes < 1440.0 else 60.0)
     else:
         silence_min = 0.0
+
+    # If a tiny scout buy (<= $150 total) occurred within 30m before the main wakeup wave,
+    # look past that single scout pre-cluster so a $15 test buy doesn't mask a 30-day flatline.
+    if (
+        silence_min < required_min
+        and prior_swap is not None
+        and prior_idx >= 1
+        and (now - prior_swap.timestamp) <= 1800.0
+    ):
+        scout_cluster: list[SwapEvent] = [prior_swap]
+        pre_scout_swap: SwapEvent | None = None
+        for j in range(prior_idx + 1, len(meaningful)):
+            if (scout_cluster[-1].timestamp - meaningful[j].timestamp) <= cfg.cluster_max_gap_seconds:
+                scout_cluster.append(meaningful[j])
+            else:
+                pre_scout_swap = meaningful[j]
+                break
+        scout_vol = sum(s.volume_usd for s in scout_cluster)
+        if scout_vol <= 150.0:
+            if pre_scout_swap is not None:
+                pre_scout_silence = max(
+                    0.0, (scout_cluster[-1].timestamp - pre_scout_swap.timestamp) / 60.0
+                )
+            elif not page_saturated and token_created_at_ts is not None:
+                pre_scout_silence = max(
+                    0.0, (scout_cluster[-1].timestamp - token_created_at_ts) / 60.0
+                )
+            else:
+                pre_scout_silence = 0.0
+            if pre_scout_silence >= required_min:
+                silence_min = pre_scout_silence
+                buyers |= {s.owner for s in scout_cluster if s.side == "buy" and s.owner}
+                buy_usd += sum(s.volume_usd for s in scout_cluster if s.side == "buy")
 
     if silence_min < required_min:
         return SilenceAuditResult(
@@ -269,6 +304,40 @@ class RevivalWatcher:
         res.used_rpc_fallback = used_rpc
         return res
 
+    async def count_recent_unique_buyers(
+        self,
+        snap: TokenSnapshot,
+        now_ts: float,
+        window_seconds: float = 300.0,
+    ) -> tuple[int, bool]:
+        """
+        Lightweight wallet-level buyer count for candidates whose flatline silence
+        was ALREADY verified (`wc.silence_verified == True`), used when Jupiter's
+        `numOrganicBuyers` lags at 0 on an ungraduated bonding curve.
+        Never re-penalizes the token for trades that occurred while on our watchlist.
+        """
+        swaps, ok = await self._birdeye.get_recent_swaps(snap.mint, limit=30)
+        if not ok:
+            swaps, ok = await self._rpc.get_recent_activity_swaps(
+                snap.mint,
+                graduated_pool=snap.graduated_pool,
+                first_pool_id=snap.first_pool_id,
+                limit=30,
+            )
+        if not ok:
+            return 0, False
+
+        cutoff = now_ts - window_seconds
+        buyers = {
+            s.owner
+            for s in swaps
+            if s.side == "buy"
+            and s.owner
+            and s.volume_usd >= self._cfg.min_meaningful_swap_usd
+            and s.timestamp >= cutoff
+        }
+        return len(buyers), True
+
     async def enroll_candidate(
         self,
         snap: TokenSnapshot,
@@ -309,8 +378,11 @@ class RevivalWatcher:
             if og_rank is not None and (wc.og_rank is None or og_rank < wc.og_rank):
                 wc.og_rank = og_rank
                 changed = True
-            if matched or snap.vol_5m >= 25.0:
+            if snap.vol_5m >= 25.0:
                 wc.hot_until_ts = max(wc.hot_until_ts, now + self._cfg.watch_hot_window_seconds)
+                changed = True
+            elif matched:
+                wc.hot_until_ts = max(wc.hot_until_ts, now + self._cfg.watch_proactive_idle_hot_seconds)
                 changed = True
             wc.expires_at = max(wc.expires_at, now + ttl)
             wc.last_snapshot = snap
@@ -333,6 +405,7 @@ class RevivalWatcher:
             else:
                 silence_min = min(age_minutes, 30.0)
             tape_buyers = 0
+            silence_verified = False
         else:
             audit = await self.verify_silence_for_snapshot(
                 snap, age_minutes, now, catalyst_echo=matched
@@ -342,6 +415,7 @@ class RevivalWatcher:
                 return False
             silence_min = audit.silence_minutes
             tape_buyers = audit.wakeup_unique_buyers
+            silence_verified = True
             last_tape_ts = now
 
         # Enforce total 48h ring capacity by evicting oldest Warm non-catalyst candidate first
@@ -357,6 +431,12 @@ class RevivalWatcher:
         if not is_proactive_dormant and snap.price_change_5m > 5.0:
             baseline_mcap = snap.mcap / (1.0 + snap.price_change_5m / 100.0)
 
+        initial_hot_sec = (
+            self._cfg.watch_proactive_idle_hot_seconds
+            if (is_proactive_dormant and snap.vol_5m < 25.0)
+            else self._cfg.watch_hot_window_seconds
+        )
+
         wc = WatchedCandidate(
             mint=snap.mint,
             symbol=snap.symbol,
@@ -365,7 +445,7 @@ class RevivalWatcher:
             age_minutes=age_minutes,
             enrolled_at=now,
             expires_at=now + ttl,
-            hot_until_ts=now + self._cfg.watch_hot_window_seconds,
+            hot_until_ts=now + initial_hot_sec,
             entry_mcap=max(1.0, baseline_mcap),
             silence_minutes=silence_min,
             tape_unique_buyers=tape_buyers,
@@ -375,6 +455,7 @@ class RevivalWatcher:
             source_tag=source_tag,
             og_rank=og_rank,
             peak_organic_buyers=snap.num_organic_buyers_5m,
+            silence_verified=silence_verified,
             last_tape_check_ts=last_tape_ts,
             last_snapshot=snap,
         )
@@ -418,8 +499,14 @@ class RevivalWatcher:
             if wc.is_hot(now) and not self._store.is_on_cooldown(wc.mint, now)
         ]
         if len(all_hot) > self._cfg.watch_hot_max_candidates:
+            # Strictly prioritize candidates with live 5m volume (>= $25) so $0-volume
+            # proactive OGs can NEVER crowd an actively trading token out of 3s polling!
             all_hot.sort(
-                key=lambda c: (1 if c.catalyst_echo else 0, c.hot_until_ts),
+                key=lambda c: (
+                    1 if (c.last_snapshot is not None and c.last_snapshot.vol_5m >= 25.0) else 0,
+                    1 if c.catalyst_echo else 0,
+                    c.hot_until_ts,
+                ),
                 reverse=True,
             )
             hot_set = {c.mint for c in all_hot[: self._cfg.watch_hot_max_candidates]}
@@ -458,25 +545,33 @@ class RevivalWatcher:
                     wc.matched_keyword = kw
                     wc.catalyst_mint_count = count
                     if not on_cooldown:
-                        wc.hot_until_ts = max(wc.hot_until_ts, now + self._cfg.watch_hot_window_seconds)
+                        hot_dur = (
+                            self._cfg.watch_hot_window_seconds
+                            if snap.vol_5m >= 25.0
+                            else self._cfg.watch_proactive_idle_hot_seconds
+                        )
+                        wc.hot_until_ts = max(wc.hot_until_ts, now + hot_dur)
                     promoted = True
 
-            # Auto-promote Warm candidate back into 3s Hot Tier on any sub-$22k wakeup trade!
+            # Auto-promote Warm candidate to 3s Hot Tier on any sub-$22k wakeup trade,
+            # AND continuously extend Hot lease while an already-Hot candidate stays active!
             if (
-                mint not in hot_set
-                and not on_cooldown
+                not on_cooldown
                 and snap.vol_5m >= 25.0
                 and snap.mcap <= self._cfg.ingest_max_market_cap_usd
             ):
-                wc.hot_until_ts = now + self._cfg.watch_hot_window_seconds
-                promoted = True
-                logger.info(
-                    "PROMOTED TO HOT %s (%s) | mc=$%.0f | vol5m=$%.0f",
-                    wc.symbol,
-                    wc.mint[:8],
-                    snap.mcap,
-                    snap.vol_5m,
-                )
+                if mint not in hot_set:
+                    wc.hot_until_ts = now + self._cfg.watch_hot_window_seconds
+                    promoted = True
+                    logger.info(
+                        "PROMOTED TO HOT %s (%s) | mc=$%.0f | vol5m=$%.0f",
+                        wc.symbol,
+                        wc.mint[:8],
+                        snap.mcap,
+                        snap.vol_5m,
+                    )
+                else:
+                    wc.hot_until_ts = max(wc.hot_until_ts, now + 180.0)
 
             # Reset stale tape buyers when idle, and prevent 48h SOL/USD drift from distorting entry_mcap
             if snap.vol_5m == 0.0:
@@ -514,11 +609,30 @@ class RevivalWatcher:
         if snap.buy_vol_5m < req_buy_vol:
             return False
 
-        if snap.buy_skew_5m < self._cfg.min_buy_skew:
-            return False
-
         expansion = snap.mcap / max(1.0, wc.entry_mcap)
         if expansion < self._cfg.min_watch_mcap_expansion and snap.price_change_5m < 5.0:
+            return False
+
+        # Bonding-curve net-inflow breakout check: MEV/sniper scalpers flipping round-trips
+        # add equal volume to both buy_vol_5m and sell_vol_5m, compressing gross skew to ~58-63%
+        # even when +$400-$1,500 of net buy inflow is doubling/tripling the token!
+        net_buy_5m = snap.buy_vol_5m - snap.sell_vol_5m
+        req_net_inflow = (
+            self._cfg.min_net_inflow_with_catalyst_usd
+            if wc.catalyst_echo
+            else self._cfg.min_net_inflow_5m_usd
+        )
+        is_net_inflow_breakout = (
+            net_buy_5m >= req_net_inflow
+            and (expansion >= 1.20 or snap.price_change_5m >= 18.0)
+            and snap.price_change_1h > -15.0
+        )
+        min_skew = (
+            self._cfg.min_net_inflow_buy_skew
+            if is_net_inflow_breakout
+            else self._cfg.min_buy_skew
+        )
+        if snap.buy_skew_5m < min_skew:
             return False
 
         req_buyers = (
@@ -527,37 +641,41 @@ class RevivalWatcher:
             else self._cfg.min_organic_buyers
         )
 
-        # Run wallet-level swap-tape verification when:
-        #   (a) Candidate was enrolled lazily at 0 CUs (`last_tape_check_ts == 0`), OR
-        #   (b) Jupiter's `numOrganicBuyers` lags on an ungraduated curve while `num_traders_5m`
-        #       or `num_buys_5m` shows multi-wallet buy activity!
-        was_unverified = wc.last_tape_check_ts == 0.0
-        needs_tape_audit = (
-            was_unverified
-            or (
-                max(snap.num_organic_buyers_5m, wc.tape_unique_buyers) < req_buyers
-                and (snap.num_traders_5m >= req_buyers or snap.num_buys_5m >= req_buyers)
-            )
-        )
-        if (
-            needs_tape_audit
+        # Case A: Candidate was lazily enrolled at 0 CUs (`silence_verified == False`)
+        # -> verify flatline silence on its first real wakeup, then latch `silence_verified = True`.
+        if not wc.silence_verified:
+            if self._birdeye.enabled or self._rpc.enabled:
+                if (now_ts - wc.last_tape_check_ts) < 15.0:
+                    return False
+                age_now = wc.current_age_minutes(now_ts)
+                audit = await self.verify_silence_for_snapshot(
+                    snap, age_now, now_ts, catalyst_echo=wc.catalyst_echo
+                )
+                wc.last_tape_check_ts = now_ts
+                if not audit.passed:
+                    return False
+                wc.silence_verified = True
+                wc.silence_minutes = audit.silence_minutes
+                wc.tape_unique_buyers = max(wc.tape_unique_buyers, audit.wakeup_unique_buyers)
+                await self._store.upsert_watched_candidate(wc)
+            else:
+                wc.silence_verified = True
+
+        # Case B: Silence was ALREADY verified (`silence_verified == True`), but Jupiter's
+        # `numOrganicBuyers` lags at 0 on an ungraduated curve while traders/buys >= req_buyers
+        # -> count recent unique buyers on the swap tape WITHOUT re-checking silence against watchlist trades!
+        elif (
+            max(snap.num_organic_buyers_5m, wc.tape_unique_buyers) < req_buyers
+            and (snap.num_traders_5m >= req_buyers or snap.num_buys_5m >= req_buyers)
             and (self._birdeye.enabled or self._rpc.enabled)
-            and (now_ts - wc.last_tape_check_ts >= 60.0)
+            and (now_ts - wc.last_tape_check_ts) >= 12.0
         ):
-            age_now = wc.current_age_minutes(now_ts)
-            audit = await self.verify_silence_for_snapshot(
-                snap, age_now, now_ts, catalyst_echo=wc.catalyst_echo
+            recent_buyers, ok = await self.count_recent_unique_buyers(
+                snap, now_ts, window_seconds=300.0
             )
             wc.last_tape_check_ts = now_ts
-            if not audit.passed:
-                # Keep candidate in the 48h watchlist (throttled for 60s) rather than deleting it!
-                return False
-            wc.silence_minutes = (
-                audit.silence_minutes
-                if was_unverified
-                else max(wc.silence_minutes, audit.silence_minutes)
-            )
-            wc.tape_unique_buyers = max(wc.tape_unique_buyers, audit.wakeup_unique_buyers)
+            if ok:
+                wc.tape_unique_buyers = max(wc.tape_unique_buyers, recent_buyers)
 
         effective_buyers = max(snap.num_organic_buyers_5m, wc.tape_unique_buyers)
         if effective_buyers < req_buyers and not self._birdeye.enabled and not self._rpc.enabled:
@@ -596,10 +714,12 @@ class RevivalWatcher:
             cooldown_seconds=self._cfg.alert_cooldown_seconds,
             now_ts=now_ts,
         )
-        # Keep in the 48h watchlist (demoted to Warm Tier while on cooldown) for any future multi-wave play
+        # Keep in the 48h watchlist (demoted to Warm Tier while on cooldown); require fresh
+        # silence verification if a second multi-wave revival occurs after cooldown expires.
         wc.hot_until_ts = 0.0
         wc.entry_mcap = snap.mcap
         wc.tape_unique_buyers = 0
+        wc.silence_verified = False
         wc.last_tape_check_ts = 0.0
         await self._store.upsert_watched_candidate(wc)
         return True

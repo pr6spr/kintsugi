@@ -87,7 +87,11 @@ def evaluate_prefilter(
     if snap.vol_5m <= 0.0:
         return PrefilterVerdict(False, "zero_5m_volume", age_minutes=age_min)
 
-    if snap.buy_skew_5m < 0.58:
+    net_buy_5m = snap.buy_vol_5m - snap.sell_vol_5m
+    min_prefilter_skew = (
+        0.55 if (net_buy_5m >= 250.0 and snap.price_change_5m >= 15.0) else 0.58
+    )
+    if snap.buy_skew_5m < min_prefilter_skew:
         return PrefilterVerdict(False, "weak_buy_skew", age_minutes=age_min)
 
     ratio_1h = snap.vol_5m / (snap.vol_1h + 1.0)

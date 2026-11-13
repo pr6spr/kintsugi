@@ -61,7 +61,7 @@ class DiscoveryEngine:
             gecko_gate=self._gecko_gate,
             min_age_minutes=config.min_token_age_minutes,
         )
-        self._birdeye_sort_toggle = False
+        self._birdeye_sweep_idx = 0
         self._jup_cat_idx = 0
         self._runner_og_searched: dict[str, float] = {}
 
@@ -166,16 +166,26 @@ class DiscoveryEngine:
 
         turbo = self._catalyst.is_turbo_active()
         bucket = "turbo" if turbo else "screener"
-        self._birdeye_sort_toggle = not self._birdeye_sort_toggle
-        sort_by = "volume_5m_usd" if self._birdeye_sort_toggle else "trade_5m_count"
+        idx = self._birdeye_sweep_idx % 4
+        self._birdeye_sweep_idx += 1
+
+        sort_by = "trade_5m_count" if idx == 1 else "volume_5m_usd"
+        # Filter out <90m launches server-side on 3 of 4 sweeps (reaching ~$50 5m wakeups),
+        # while leaving every 4th sweep unfiltered to catch ancient `recent_listing_time=null` OGs.
+        max_listing_ts = (
+            None
+            if idx == 3
+            else int(time.time() - self._cfg.min_token_age_minutes * 60.0)
+        )
 
         mints = await self._birdeye.list_microcap_candidates(
             min_mcap=self._cfg.min_market_cap_usd,
             max_mcap=self._cfg.ingest_max_market_cap_usd,
-            min_liquidity=self._cfg.min_liquidity_usd,
+            min_liquidity=min(500.0, self._cfg.min_liquidity_usd),
             sort_by=sort_by,
-            limit=50,
+            limit=100,
             bucket=bucket,
+            max_recent_listing_time=max_listing_ts,
         )
         return await self.ingest_mints(mints, source_tag=f"birdeye_{bucket}:{sort_by}")
 
