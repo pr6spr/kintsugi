@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
+from typing import Any
 import httpx
 from pydantic import SecretStr
 
@@ -22,6 +23,41 @@ def format_duration_minutes(minutes: float) -> str:
         rem = int(minutes % 60)
         return f"{hrs}h {rem}m" if rem else f"{hrs}h"
     return f"{int(round(minutes))}m"
+
+
+def hopper_deep_link(mint: str, bot_username: str = "iradei_bot") -> str | None:
+    clean = (bot_username or "").strip().lstrip("@")
+    addr = (mint or "").strip()
+    if not clean or not addr:
+        return None
+    return f"https://t.me/{clean}?start=sc_{addr}"
+
+
+def hopper_reply_markup(
+    mint: str, bot_username: str = "iradei_bot"
+) -> dict[str, Any] | None:
+    url = hopper_deep_link(mint, bot_username)
+    if url is None:
+        return None
+    return {"inline_keyboard": [[{"text": "⚡ Open in Hopper", "url": url}]]}
+
+
+def build_lattice_brief(
+    wc: WatchedCandidate,
+    snap: TokenSnapshot,
+    score: RevivalScoreBreakdown,
+) -> str:
+    """
+    Exact 4-line Lattice channel brief contract (`name · tag`, `symbol`, `mint`, `score.1f`):
+      Stable Inu · CATALYST
+      SI
+      6zuDiAw3NviBwcLZfTztHJgtCmeNWfyFxYVoXtNYpump
+      89.5
+    """
+    raw_sym = (snap.symbol or wc.symbol or "UNKNOWN").strip()
+    raw_name = (snap.name or wc.name or raw_sym).strip()
+    tag = " · CATALYST" if wc.catalyst_echo else " · REVIVAL"
+    return f"{raw_name}{tag}\n{raw_sym}\n{wc.mint}\n{score.total_score:.1f}"
 
 
 def build_alert_html(
@@ -89,62 +125,50 @@ class TelegramNotifier:
         self,
         bot_token: SecretStr,
         chat_id: str,
+        summary_chat_id: str = "",
+        hopper_bot_username: str = "iradei_bot",
         dry_run: bool = False,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self._token = bot_token
         self._chat_id = chat_id.strip()
+        self._summary_chat_id = summary_chat_id.strip()
+        self._hopper_bot = hopper_bot_username.strip().lstrip("@")
         self._dry_run = dry_run
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(timeout=10.0)
+
+    @property
+    def lattice_enabled(self) -> bool:
+        return bool(self._summary_chat_id)
 
     async def close(self) -> None:
         if self._owns_client:
             await self._client.aclose()
 
-    async def send_revival_alert(
+    async def _post_message(
         self,
-        wc: WatchedCandidate,
-        snap: TokenSnapshot,
-        score: RevivalScoreBreakdown,
+        chat_id: str,
+        text: str,
+        parse_mode: str | None = None,
+        reply_markup: dict[str, Any] | None = None,
     ) -> bool:
-        msg_html = build_alert_html(wc, snap, score)
-        if self._dry_run:
-            logger.info(
-                "[DRY-RUN ALERT] %s (%s) | MC=$%.0f | Score=%.1f | Flatline=%s",
-                snap.symbol,
-                wc.mint,
-                snap.mcap,
-                score.total_score,
-                format_duration_minutes(wc.silence_minutes),
-            )
-            return True
-
         token_val = self._token.get_secret_value()
-        if not token_val or not self._chat_id:
-            logger.warning("Telegram credentials missing; logging alert locally only")
-            logger.info("ALERT: %s (%s) MC=$%.0f Score=%.1f", snap.symbol, wc.mint, snap.mcap, score.total_score)
-            return True
-
         url = f"https://api.telegram.org/bot{token_val}/sendMessage"
-        payload = {
-            "chat_id": self._chat_id,
-            "text": msg_html,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True,
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "text": text,
+            "link_preview_options": {"is_disabled": True},
         }
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
 
         for attempt in range(3):
             try:
                 resp = await self._client.post(url, json=payload)
                 if resp.status_code == 200:
-                    logger.info(
-                        "DISPATCHED ALERT: %s (%s) | MC=$%.0f | Score=%.1f",
-                        snap.symbol,
-                        wc.mint[:8],
-                        snap.mcap,
-                        score.total_score,
-                    )
                     return True
                 if resp.status_code == 429:
                     retry_after = 2.0
@@ -164,6 +188,76 @@ class TelegramNotifier:
                     attempt + 1,
                     type(exc).__name__,
                 )
-                await asyncio.sleep(1.0 * (attempt + 1))
+                await asyncio.sleep(1.5 * (attempt + 1))
 
         return False
+
+    async def send_revival_alert(
+        self,
+        wc: WatchedCandidate,
+        snap: TokenSnapshot,
+        score: RevivalScoreBreakdown,
+    ) -> bool:
+        msg_html = build_alert_html(wc, snap, score)
+        brief_txt = build_lattice_brief(wc, snap, score)
+        markup = hopper_reply_markup(wc.mint, self._hopper_bot)
+
+        if self._dry_run:
+            logger.info(
+                "[DRY-RUN ALERT] %s (%s) | MC=$%.0f | Score=%.1f | Flatline=%s",
+                snap.symbol,
+                wc.mint,
+                snap.mcap,
+                score.total_score,
+                format_duration_minutes(wc.silence_minutes),
+            )
+            return True
+
+        token_val = self._token.get_secret_value()
+        if not token_val or (not self._chat_id and not self._summary_chat_id):
+            logger.warning("Telegram credentials missing; logging alert locally only")
+            logger.info("ALERT: %s (%s) MC=$%.0f Score=%.1f", snap.symbol, wc.mint, snap.mcap, score.total_score)
+            return True
+
+        main_ok = False
+        if self._chat_id:
+            main_ok = await self._post_message(
+                chat_id=self._chat_id,
+                text=msg_html,
+                parse_mode="HTML",
+                reply_markup=markup,
+            )
+            if main_ok:
+                logger.info(
+                    "DISPATCHED ALERT: %s (%s) | MC=$%.0f | Score=%.1f",
+                    snap.symbol,
+                    wc.mint[:8],
+                    snap.mcap,
+                    score.total_score,
+                )
+
+        # Dispatch the 4-line Lattice brief + `⚡ Open in Hopper` button to Lattice summary channel
+        lattice_ok = False
+        if self._summary_chat_id and self._summary_chat_id != self._chat_id:
+            lattice_ok = await self._post_message(
+                chat_id=self._summary_chat_id,
+                text=brief_txt,
+                parse_mode=None,
+                reply_markup=markup,
+            )
+            if lattice_ok:
+                logger.info(
+                    "DISPATCHED LATTICE BRIEF: %s (%s) | Score=%.1f",
+                    snap.symbol,
+                    wc.mint[:8],
+                    score.total_score,
+                )
+        elif self._summary_chat_id and not self._chat_id:
+            lattice_ok = await self._post_message(
+                chat_id=self._summary_chat_id,
+                text=brief_txt,
+                parse_mode=None,
+                reply_markup=markup,
+            )
+
+        return main_ok or lattice_ok
