@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
+from pathlib import Path
 import signal
 import sys
+from dotenv import dotenv_values
 import httpx
+from pydantic import SecretStr
 
 from src.catalyst_detector import CatalystDetector
 from src.clients.birdeye import BirdeyeClient
@@ -29,6 +33,65 @@ async def _sleep_or_stop(stop_evt: asyncio.Event, seconds: float) -> bool:
         return True
     except asyncio.TimeoutError:
         return False
+
+
+async def _start_health_server(
+    port: int,
+    ready_evt: asyncio.Event,
+    watcher: RevivalWatcher,
+    birdeye: BirdeyeClient,
+) -> asyncio.AbstractServer | None:
+    if port <= 0:
+        return None
+
+    async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            req_line = await asyncio.wait_for(reader.readline(), timeout=2.0)
+            parts = req_line.decode("latin-1", errors="ignore").split()
+            path = parts[1] if len(parts) >= 2 else "/"
+
+            if path == "/ready":
+                is_ready = ready_evt.is_set()
+                status_code = "200 OK" if is_ready else "503 Service Unavailable"
+                body = json.dumps(
+                    {
+                        "status": "ready" if is_ready else "starting",
+                        "watching": watcher.active_count,
+                        "birdeye_enabled": birdeye.enabled,
+                    }
+                ).encode("utf-8")
+            elif path in ("/health", "/"):
+                status_code = "200 OK"
+                body = json.dumps(
+                    {
+                        "status": "ok",
+                        "ready": ready_evt.is_set(),
+                        "watching": watcher.active_count,
+                        "birdeye_enabled": birdeye.enabled,
+                    }
+                ).encode("utf-8")
+            else:
+                status_code = "404 Not Found"
+                body = b'{"status":"not_found"}'
+
+            resp = (
+                f"HTTP/1.1 {status_code}\r\n"
+                "Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii") + body
+            writer.write(resp)
+            await writer.drain()
+        except Exception:
+            pass
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    return await asyncio.start_server(_handle, host="127.0.0.1", port=port)
 
 
 async def run_scanner(cfg: ScannerConfig, dry_run: bool = False, duration_sec: float = 0.0) -> None:
@@ -95,6 +158,7 @@ async def run_scanner(cfg: ScannerConfig, dry_run: bool = False, duration_sec: f
 
     pump_stream = PumpPortalStream(on_launch=lambda evt: _ingest_launch_discard(catalyst, evt))
 
+    ready_evt = asyncio.Event()
     stop_evt = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -103,13 +167,18 @@ async def run_scanner(cfg: ScannerConfig, dry_run: bool = False, duration_sec: f
         except NotImplementedError:
             pass
 
+    health_server = await _start_health_server(
+        0 if dry_run else cfg.health_port, ready_evt, watcher, birdeye
+    )
+
     logger.info(
-        "Starting Solana Catalyst Revival Scanner | dry_run=%s | min_age=%.0fm | max_mc=$%.0f | birdeye=%s | alchemy_fallback=%s",
+        "Starting Solana Catalyst Revival Scanner | dry_run=%s | min_age=%.0fm | max_mc=$%.0f | birdeye=%s | alchemy_fallback=%s | health_port=%s",
         dry_run,
         cfg.min_token_age_minutes,
         cfg.alert_max_market_cap_usd,
-        "enabled" if birdeye.enabled else "waiting_for_key (using zero-CU + RPC fallback)",
+        "enabled" if birdeye.enabled else "waiting_for_key (auto-hotloads .env)",
         "enabled" if rpc_fallback.enabled else "disabled",
+        "off" if dry_run else cfg.health_port,
     )
 
     async def _jupiter_recent_loop() -> None:
@@ -118,37 +187,51 @@ async def run_scanner(cfg: ScannerConfig, dry_run: bool = False, duration_sec: f
                 launches = await jupiter.get_recent_launches()
                 for evt in launches:
                     await catalyst.ingest_launch(evt)
+                ready_evt.set()
             except Exception as exc:
                 logger.warning("Jupiter /recent loop error: %s", type(exc).__name__)
             if await _sleep_or_stop(stop_evt, cfg.jupiter_recent_interval_sec):
                 break
 
     async def _birdeye_screener_loop() -> None:
+        env_path = Path(".env")
         while not stop_evt.is_set():
+            if not birdeye.enabled and env_path.is_file():
+                try:
+                    raw_key = (dotenv_values(env_path).get("BIRDEYE_API_KEY") or "").strip()
+                    if raw_key:
+                        birdeye.update_api_key(SecretStr(raw_key))
+                        logger.info("Detected BIRDEYE_API_KEY in .env; hot-activated Birdeye Lite client!")
+                except Exception:
+                    pass
+
             if birdeye.enabled:
                 try:
                     await discovery.run_birdeye_sweep_once()
                 except Exception as exc:
                     logger.warning("Birdeye sweep error: %s", type(exc).__name__)
-            interval = (
-                cfg.birdeye_turbo_interval_sec
-                if catalyst.is_turbo_active()
-                else cfg.birdeye_cruise_interval_sec
-            )
-            # Wake faster if catalyst turbo activates mid-sleep
+                interval = (
+                    cfg.birdeye_turbo_interval_sec
+                    if catalyst.is_turbo_active()
+                    else cfg.birdeye_cruise_interval_sec
+                )
+            else:
+                interval = 30.0  # Check .env every 30s until key is added
+
             waited = 0.0
             while waited < interval and not stop_evt.is_set():
                 step = min(5.0, interval - waited)
                 if await _sleep_or_stop(stop_evt, step):
                     return
                 waited += step
-                if catalyst.is_turbo_active() and waited >= cfg.birdeye_turbo_interval_sec:
+                if birdeye.enabled and catalyst.is_turbo_active() and waited >= cfg.birdeye_turbo_interval_sec:
                     break
 
     async def _aux_discovery_loop() -> None:
         while not stop_evt.is_set():
             try:
                 await discovery.run_aux_zero_cu_sweep_once()
+                ready_evt.set()
             except Exception as exc:
                 logger.warning("Aux discovery error: %s", type(exc).__name__)
             if await _sleep_or_stop(stop_evt, cfg.aux_discovery_interval_sec):
@@ -201,6 +284,9 @@ async def run_scanner(cfg: ScannerConfig, dry_run: bool = False, duration_sec: f
             await stop_evt.wait()
     finally:
         pump_stream.stop()
+        if health_server is not None:
+            health_server.close()
+            await health_server.wait_closed()
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

@@ -92,9 +92,10 @@ class ScannerConfig(BaseModel):
     birdeye_turbo_duration_sec: float = 80.0
     birdeye_ws_enabled: bool = False
 
-    # Auxiliary zero-CU discovery cadences
+    # Auxiliary zero-CU discovery cadences & health probe
     jupiter_recent_interval_sec: float = 15.0
     aux_discovery_interval_sec: float = 20.0
+    health_port: int = 8795
 
     @classmethod
     def from_env(cls, env_file: Path | str | None = None) -> ScannerConfig:
@@ -136,6 +137,7 @@ class ScannerConfig(BaseModel):
             birdeye_cruise_interval_sec=_env_float("BIRDEYE_CRUISE_INTERVAL_SEC", 180.0),
             birdeye_turbo_interval_sec=_env_float("BIRDEYE_TURBO_INTERVAL_SEC", 20.0),
             birdeye_ws_enabled=_env_bool("BIRDEYE_WS_ENABLED", False),
+            health_port=_env_int("CATALYST_HEALTH_PORT", 8795),
         )
 
     def has_birdeye(self) -> bool:

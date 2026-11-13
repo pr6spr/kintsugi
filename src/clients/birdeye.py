@@ -39,6 +39,9 @@ class BirdeyeClient:
     def enabled(self) -> bool:
         return bool(self._api_key.get_secret_value())
 
+    def update_api_key(self, new_key: SecretStr) -> None:
+        self._api_key = new_key
+
     async def close(self) -> None:
         if self._owns_client:
             await self._client.aclose()
