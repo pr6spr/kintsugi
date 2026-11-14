@@ -358,12 +358,16 @@ async def run_audit(args: argparse.Namespace) -> dict[str, Any]:
         else:
             target_version = latest_row["score_version"] if latest_row else code_ver
 
-    params: list[Any] = [target_version]
-    where_sql = "WHERE score_version = ?"
+    params: list[Any] = []
+    clauses: list[str] = []
+    if target_version != "all":
+        clauses.append("score_version = ?")
+        params.append(target_version)
     if args.since_hours is not None and args.since_hours > 0:
         cutoff_ts = now_ts - args.since_hours * 3600.0
-        where_sql += " AND alerted_at >= ?"
+        clauses.append("alerted_at >= ?")
         params.append(cutoff_ts)
+    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
 
     call_rows = [
         dict(r)
@@ -371,6 +375,14 @@ async def run_audit(args: argparse.Namespace) -> dict[str, Any]:
             f"SELECT * FROM alert_call_log {where_sql} ORDER BY id ASC", params
         ).fetchall()
     ]
+    version_start_ts: float | None = None
+    if target_version != "all":
+        ver_first = conn.execute(
+            "SELECT MIN(alerted_at) AS first_ts FROM alert_call_log WHERE score_version = ?",
+            (target_version,),
+        ).fetchone()
+        if ver_first and ver_first["first_ts"] is not None:
+            version_start_ts = float(ver_first["first_ts"])
     prior_dispatched_mints = {
         r["mint"]
         for r in conn.execute(
@@ -385,6 +397,9 @@ async def run_audit(args: argparse.Namespace) -> dict[str, Any]:
 
     if args.since_hours is not None and args.since_hours > 0:
         window_start_ts = now_ts - args.since_hours * 3600.0
+        if target_version != "all" and version_start_ts is not None:
+            ver_anchor = min(version_start_ts, svc_start) if svc_start else version_start_ts
+            window_start_ts = max(window_start_ts, ver_anchor)
     elif call_rows:
         first_row_ts = float(call_rows[0]["alerted_at"])
         window_start_ts = min(first_row_ts, svc_start) if svc_start else first_row_ts
