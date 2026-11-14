@@ -1,0 +1,399 @@
+/**
+ * Kintsugi read-only scanner adapter + 0-CU live market feed:
+ * - Reads dispatched calls (`dispatched = 1`) from Kintsugi's `alert_call_log` in `data/kintsugi.sqlite`.
+ * - Enforces the Organic 64.0-80.9 sweet-spot filter (`catalyst_echo == 0`, `64.0 <= total_score <= 80.9`).
+ * - Computes accurate constant-product reserves (`reserveBase`, `reserveQuoteUsd`) for both ungraduated pump.fun
+ *   bonding curves (30 SOL * 1.073B virtual invariant) and graduated PumpSwap / Raydium AMM pools.
+ * - Samples live prices, liquidity, and 5m flow every 5 s via DexScreener `/tokens/v1/solana` (with Jupiter `/tokens/v2`
+ *   fallback for any missing mint) at zero Birdeye CU cost.
+ */
+import { statSync } from 'node:fs';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import type { DexSample, PrintFlow, Venue } from './engine.js';
+
+export interface CallRow {
+  alertId: number;
+  mint: string;
+  symbol: string;
+  name: string;
+  /** Alert timestamp in Unix milliseconds. */
+  at: number;
+  entryPrice: number | null;
+  entryMcap: number | null;
+  liquidityUsd: number | null;
+  /** Total token supply in whole tokens (`mcap_usd / usd_price`), or null when unknown. */
+  supply: number | null;
+  totalScore: number;
+  convictionLabel: string;
+  catalystEcho: boolean;
+}
+
+export interface SweetSpotRule {
+  organicOnly: boolean;
+  minScore: number;
+  maxScore: number;
+}
+
+export interface LiveSample extends DexSample {
+  dexId: string | null;
+}
+
+export interface Print {
+  at: number;
+  sig: string;
+  price: number;
+  source: 'tape' | 'dex';
+  reserveBase: number | null;
+  reserveQuoteUsd: number | null;
+  side?: 1 | -1;
+  quoteUsd?: number | null;
+}
+
+const PUMP_VIRTUAL_SOL = 30;
+const PUMP_VIRTUAL_BASE = 1_073_000_000;
+const SOL_MINT = 'So11111111111111111111111111111111111111112';
+
+const positive = (value: unknown): number | null => {
+  const n = Number(value);
+  return value !== null && value !== undefined && Number.isFinite(n) && n > 0 ? n : null;
+};
+
+const finite = (value: unknown): number | null => {
+  const n = Number(value);
+  return value === undefined || value === null || !Number.isFinite(n) ? null : n;
+};
+
+/** Raw mint supply (a decimal integer string) to whole tokens; null when missing or malformed. */
+export function supplyOf(raw: string | null | undefined, decimals: number | null | undefined): number | null {
+  if (raw === null || raw === undefined || !/^[0-9]{1,30}$/.test(String(raw)) || decimals === null || decimals === undefined) return null;
+  const value = Number(BigInt(String(raw))) / 10 ** Number(decimals);
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+/** Whether a dispatched Kintsugi call belongs to the Organic sweet spot (`64.0-80.9`, non-catalyst). */
+export function isSweetSpotCall(call: Pick<CallRow, 'catalystEcho' | 'totalScore'>, rule: SweetSpotRule): boolean {
+  if (rule.organicOnly && call.catalystEcho) return false;
+  if (!Number.isFinite(call.totalScore)) return false;
+  const rounded = Math.round(call.totalScore * 10) / 10;
+  return rounded >= rule.minScore - 1e-9 && rounded <= rule.maxScore + 1e-9;
+}
+
+/** Pools whose USD liquidity follows the square root of price: pump curves, PumpSwap, Raydium's AMM and CPMM. */
+export function isConstantProduct(dexId: string | undefined, labels: readonly string[] | undefined): boolean {
+  const id = (dexId ?? '').toLowerCase();
+  if (id === 'pumpfun' || id === 'pumpswap') return true;
+  if (id === 'raydium') return !(labels ?? []).some(label => /clmm/i.test(label));
+  return false;
+}
+
+/**
+ * Estimates constant-product pool pricing base reserve (whole tokens) and withdrawable real quote reserve (USD):
+ * - On an ungraduated pump.fun bonding curve (`dexId === 'pumpfun'`, or pre-Dex `...pump` sub-$65k curve), swaps are
+ *   priced on virtual reserves (`B_virt * Q_virt_sol = 30 * 1.073e9`), while real withdrawable SOL is `Q_virt - 30 SOL`.
+ * - On a graduated / standard AMM (`pumpswap`, `raydium`, etc.), `reserveQuoteUsd = liquidityUsd / 2` and
+ *   `reserveBase = reserveQuoteUsd / priceUsd`.
+ */
+export function estimateVenue(input: {
+  priceUsd: number | null;
+  liquidityUsd: number | null;
+  dexId?: string | null;
+  mint: string;
+  mcapUsd?: number | null;
+  solUsd?: number | null;
+}): Venue {
+  const price = positive(input.priceUsd);
+  if (price === null) return { reserveBase: null, reserveQuoteUsd: null };
+  const liq = positive(input.liquidityUsd);
+  const mcap = positive(input.mcapUsd);
+  const sol = positive(input.solUsd);
+  const id = (input.dexId ?? '').trim().toLowerCase();
+
+  const isPumpCurve =
+    id === 'pumpfun' ||
+    (id === '' &&
+      input.mint.endsWith('pump') &&
+      (mcap === null || mcap < 65_000) &&
+      (liq === null || (mcap !== null && liq < mcap * 0.85)));
+
+  if (isPumpCurve) {
+    const snapRealQuote = liq !== null ? liq / 2 : 0;
+    if (sol !== null) {
+      const v0Usd = PUMP_VIRTUAL_SOL * sol;
+      const reserveBase = Math.sqrt((PUMP_VIRTUAL_SOL * PUMP_VIRTUAL_BASE * sol) / price);
+      const virtQuoteUsd = reserveBase * price;
+      const curveRealQuote = Math.max(0, virtQuoteUsd - v0Usd);
+      const realQuote = Math.max(curveRealQuote, snapRealQuote);
+      return {
+        reserveBase: Number.isFinite(reserveBase) && reserveBase > 0 ? reserveBase : null,
+        reserveQuoteUsd: realQuote > 0 ? realQuote : null,
+      };
+    }
+    return {
+      reserveBase: Math.max(snapRealQuote > 0 ? snapRealQuote / price : 0, 500_000_000),
+      reserveQuoteUsd: snapRealQuote > 0 ? snapRealQuote : null,
+    };
+  }
+
+  if (liq !== null) {
+    const reserveQuoteUsd = liq / 2;
+    const reserveBase = reserveQuoteUsd / price;
+    return {
+      reserveBase: Number.isFinite(reserveBase) && reserveBase > 0 ? reserveBase : null,
+      reserveQuoteUsd,
+    };
+  }
+  return { reserveBase: null, reserveQuoteUsd: null };
+}
+
+/**
+ * Estimates incremental net USD order flow over `(prevAt, sample.at]` from DexScreener's rolling 5m window so
+ * `EngineState.netFlow` powers the 30-minute dead-tape invalidation rule without needing raw gRPC swap rows.
+ */
+export function incrementalFlow(sample: Pick<DexSample, 'at' | 'vol5mUsd' | 'buys5m' | 'sells5m'>, prevAt: number): PrintFlow | undefined {
+  const dt = Math.min(300_000, Math.max(0, sample.at - prevAt));
+  const vol = sample.vol5mUsd ?? 0;
+  const buys = sample.buys5m;
+  const sells = sample.sells5m;
+  if (!(dt > 0) || !(vol > 0) || buys === null || sells === null) return undefined;
+  const txns = buys + sells;
+  if (!(txns > 0)) return undefined;
+  const netUsd = vol * (dt / 300_000) * ((buys - sells) / txns);
+  if (!Number.isFinite(netUsd) || Math.abs(netUsd) < 1e-6) return undefined;
+  return { side: netUsd > 0 ? 1 : -1, quoteUsd: Math.abs(netUsd) };
+}
+
+export class KintsugiReader {
+  private readonly db: DatabaseSync;
+  private readonly path: string;
+  private readonly statements = new Map<string, StatementSync>();
+
+  constructor(path: string) {
+    this.path = path;
+    this.db = new DatabaseSync(path, { readOnly: true, timeout: 5_000 });
+  }
+
+  private prepare(sql: string): StatementSync {
+    let statement = this.statements.get(sql);
+    if (!statement) {
+      statement = this.db.prepare(sql);
+      this.statements.set(sql, statement);
+    }
+    return statement;
+  }
+
+  /** Highest `alert_call_log.id` recorded so far (used on first start so historical calls are not replayed). */
+  maxAlertId(): number {
+    const row = this.prepare('SELECT COALESCE(MAX(id), 0) AS id FROM alert_call_log').get() as { id: number };
+    return Number(row.id);
+  }
+
+  /** Live dispatched calls (`dispatched = 1`) after `afterId`, oldest first. */
+  callsAfter(afterId: number, limit = 50): CallRow[] {
+    const rows = this.prepare(`
+      SELECT id AS alertId, mint, symbol, name, alerted_at AS alertedAt,
+             usd_price AS entryPrice, mcap_usd AS entryMcap, liquidity_usd AS liquidityUsd,
+             total_score AS totalScore, conviction_label AS convictionLabel, catalyst_echo AS catalystEcho
+      FROM alert_call_log
+      WHERE id > ? AND dispatched = 1
+      ORDER BY id ASC
+      LIMIT ?
+    `).all(afterId, limit) as Array<Record<string, unknown>>;
+
+    return rows.map(raw => {
+      const mint = String(raw.mint ?? '');
+      const entryPrice = positive(raw.entryPrice);
+      const entryMcap = positive(raw.entryMcap);
+      const supply = entryPrice !== null && entryMcap !== null ? Math.round((entryMcap / entryPrice) * 1e6) / 1e6 : null;
+      const alertedSec = Number(raw.alertedAt ?? 0);
+      const at = alertedSec > 1e11 ? Math.round(alertedSec) : Math.round(alertedSec * 1000);
+      return {
+        alertId: Number(raw.alertId),
+        mint,
+        symbol: String(raw.symbol || mint.slice(0, 4)),
+        name: String(raw.name || raw.symbol || mint.slice(0, 4)),
+        at,
+        entryPrice,
+        entryMcap,
+        liquidityUsd: positive(raw.liquidityUsd),
+        supply: supply !== null && Number.isFinite(supply) && supply > 0 ? supply : null,
+        totalScore: Number(raw.totalScore ?? 0),
+        convictionLabel: String(raw.convictionLabel ?? ''),
+        catalystEcho: Number(raw.catalystEcho ?? 0) !== 0,
+      };
+    });
+  }
+
+  /** Heartbeat of the Kintsugi scanner in Unix ms (WAL/DB mtime + latest watchlist/young-mint write). */
+  scannerTickAt(): number {
+    let latestMs = 0;
+    for (const candidate of [`${this.path}-wal`, this.path]) {
+      try {
+        latestMs = Math.max(latestMs, statSync(candidate).mtimeMs);
+      } catch {
+        /* ignore missing -wal */
+      }
+    }
+    try {
+      const row = this.prepare('SELECT COALESCE(MAX(enrolled_at), 0) AS ts FROM watched_candidates').get() as { ts: number } | undefined;
+      if (row && Number(row.ts) > 0) latestMs = Math.max(latestMs, Number(row.ts) * 1000);
+    } catch {
+      /* optional table in minimal unit tests */
+    }
+    return Math.round(latestMs);
+  }
+
+  close(): void {
+    this.db.close();
+  }
+}
+
+const DEX = 'https://api.dexscreener.com/tokens/v1/solana';
+const JUP_SEARCH = 'https://api.jup.ag/tokens/v2/search';
+
+interface RawPair {
+  baseToken?: { address?: string };
+  priceUsd?: string;
+  liquidity?: { usd?: number };
+  volume?: { m5?: number; h1?: number };
+  txns?: { m5?: { buys?: number; sells?: number } };
+  priceChange?: { m5?: number };
+  pairAddress?: string;
+  dexId?: string;
+  labels?: string[];
+}
+
+interface RawJupToken {
+  id?: string;
+  usdPrice?: number;
+  liquidity?: number;
+  stats5m?: {
+    priceChange?: number;
+    buyVolume?: number;
+    sellVolume?: number;
+    numBuys?: number;
+    numSells?: number;
+  };
+  stats1h?: {
+    buyVolume?: number;
+    sellVolume?: number;
+  };
+  graduatedPool?: string;
+}
+
+/** Fetches live SOL/USD spot from DexScreener at 0 CU cost. */
+export async function fetchSolUsd(): Promise<number | null> {
+  try {
+    const response = await fetch(`${DEX}/${SOL_MINT}`, {
+      headers: { accept: 'application/json' },
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!response.ok) return null;
+    const pairs = (await response.json()) as RawPair[];
+    let bestLiq = -1;
+    let bestPrice: number | null = null;
+    for (const pair of Array.isArray(pairs) ? pairs : []) {
+      if (pair.baseToken?.address !== SOL_MINT) continue;
+      const p = positive(pair.priceUsd);
+      const liq = Number(pair.liquidity?.usd ?? 0);
+      if (p !== null && liq > bestLiq) {
+        bestLiq = liq;
+        bestPrice = p;
+      }
+    }
+    return bestPrice;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Best-liquidity live sample for each mint via DexScreener `/tokens/v1/solana` (batches of 30), with automatic
+ * Jupiter `/tokens/v2/search` fallback for any mint temporarily absent on DexScreener. Zero Birdeye CU usage.
+ */
+export async function dexSamples(mints: string[], at = Date.now(), jupiterApiKey = ''): Promise<Map<string, LiveSample>> {
+  const unique = [...new Set(mints.filter(Boolean))];
+  const out = new Map<string, LiveSample>();
+  for (let i = 0; i < unique.length; i += 30) {
+    const batch = unique.slice(i, i + 30);
+    try {
+      const response = await fetch(`${DEX}/${batch.join(',')}`, {
+        headers: { accept: 'application/json' },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) continue;
+      const pairs = (await response.json()) as RawPair[];
+      const best = new Map<string, RawPair>();
+      for (const pair of Array.isArray(pairs) ? pairs : []) {
+        const mint = pair.baseToken?.address;
+        const price = Number(pair.priceUsd);
+        if (!mint || !Number.isFinite(price) || price <= 0) continue;
+        const current = best.get(mint);
+        if (!current || Number(pair.liquidity?.usd ?? 0) > Number(current.liquidity?.usd ?? 0)) best.set(mint, pair);
+      }
+      for (const [mint, pair] of best) {
+        const liquidity = finite(pair.liquidity?.usd);
+        out.set(mint, {
+          at,
+          priceUsd: Number(pair.priceUsd),
+          liquidityUsd: liquidity !== null && liquidity > 0 ? liquidity : null,
+          vol5mUsd: finite(pair.volume?.m5),
+          vol1hUsd: finite(pair.volume?.h1),
+          buys5m: finite(pair.txns?.m5?.buys),
+          sells5m: finite(pair.txns?.m5?.sells),
+          priceChange5m: finite(pair.priceChange?.m5),
+          pairAddress: pair.pairAddress ?? null,
+          constantProduct: isConstantProduct(pair.dexId, pair.labels),
+          dexId: pair.dexId ?? null,
+        });
+      }
+    } catch {
+      /* next tick retries */
+    }
+  }
+
+  const missing = unique.filter(mint => !out.has(mint));
+  if (missing.length > 0 && jupiterApiKey) {
+    for (let i = 0; i < missing.length; i += 50) {
+      const batch = missing.slice(i, i + 50);
+      try {
+        const response = await fetch(`${JUP_SEARCH}?query=${encodeURIComponent(batch.join(','))}`, {
+          headers: { accept: 'application/json', 'x-api-key': jupiterApiKey },
+          signal: AbortSignal.timeout(8_000),
+        });
+        if (!response.ok) continue;
+        const items = (await response.json()) as RawJupToken[];
+        for (const item of Array.isArray(items) ? items : []) {
+          const mint = item.id;
+          const price = positive(item.usdPrice);
+          if (!mint || price === null || out.has(mint)) continue;
+          const liq = positive(item.liquidity);
+          const s5 = item.stats5m;
+          const s1 = item.stats1h;
+          const vol5m = s5 && (s5.buyVolume !== undefined || s5.sellVolume !== undefined)
+            ? (Number(s5.buyVolume ?? 0) + Number(s5.sellVolume ?? 0))
+            : null;
+          const vol1h = s1 && (s1.buyVolume !== undefined || s1.sellVolume !== undefined)
+            ? (Number(s1.buyVolume ?? 0) + Number(s1.sellVolume ?? 0))
+            : null;
+          const graduated = Boolean(item.graduatedPool);
+          out.set(mint, {
+            at,
+            priceUsd: price,
+            liquidityUsd: liq,
+            vol5mUsd: vol5m !== null && Number.isFinite(vol5m) ? vol5m : null,
+            vol1hUsd: vol1h !== null && Number.isFinite(vol1h) ? vol1h : null,
+            buys5m: finite(s5?.numBuys),
+            sells5m: finite(s5?.numSells),
+            priceChange5m: finite(s5?.priceChange),
+            pairAddress: item.graduatedPool ?? null,
+            constantProduct: true,
+            dexId: graduated ? 'pumpswap' : mint.endsWith('pump') ? 'pumpfun' : null,
+          });
+        }
+      } catch {
+        /* next tick retries */
+      }
+    }
+  }
+  return out;
+}

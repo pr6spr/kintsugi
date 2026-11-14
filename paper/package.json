@@ -1,0 +1,22 @@
+{
+  "name": "kintsugi-paper",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "tsx src/main.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test test/engine.test.ts test/sizing.test.ts test/adversarial-profit-floor.test.ts test/dead-tape-adversarial.test.ts test/kintsugi-feed.test.ts"
+  },
+  "dependencies": {
+    "dotenv": "^17.2.3"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.0",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.3"
+  }
+}

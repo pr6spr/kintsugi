@@ -25,4 +25,6 @@ __pycache__/
 .mypy_cache/
 dist/
 build/
+node_modules/
+paper/node_modules/
 .agents/

@@ -1,0 +1,191 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { markValue, onAssess, onPrint, openPosition, RULES } from '../src/engine.js';
+import { estimateVenue, incrementalFlow, isSweetSpotCall, KintsugiReader, type SweetSpotRule } from '../src/feed.js';
+import { laneOf } from '../src/lane.js';
+import { boughtText } from '../src/screens.js';
+import { openSize, sizeCall, type SizingRule } from '../src/sizing.js';
+
+const SWEET_SPOT: SweetSpotRule = { organicOnly: true, minScore: 64.0, maxScore: 80.9 };
+const KINTSUGI_SIZING: SizingRule = { callUsd: 0, supplyPct: 2.5, cashGate: true };
+const FILLS = { feeBps: 100, slippageBps: 100 };
+const OWNER = {
+  timeStopMs: 180 * 60_000,
+  timeStopMultiple: 2,
+  horizonMs: 72 * 3_600_000,
+  stopLoss: 0.4,
+  profitLock: false,
+  runnerTrail: false,
+};
+
+test('sweet-spot gate trades ONLY 64.0-80.9 Organic calls and rejects Catalyst or 81+ blowoffs', () => {
+  // Exact quoted sweet-spot winners from Kintsugi audit:
+  const accepted = [
+    { symbol: 'BOND', totalScore: 64.0, catalystEcho: false },
+    { symbol: 'Poly', totalScore: 67.1, catalystEcho: false },
+    { symbol: 'CYBERWAR', totalScore: 67.5, catalystEcho: false },
+    { symbol: 'DOGCOIN', totalScore: 69.0, catalystEcho: false },
+    { symbol: 'Theo', totalScore: 72.3, catalystEcho: false },
+    { symbol: 'PREDICTOOR', totalScore: 73.4, catalystEcho: false },
+    { symbol: 'TLM', totalScore: 79.6, catalystEcho: false },
+    { symbol: 'Bluehaven', totalScore: 80.3, catalystEcho: false },
+    { symbol: 'Tired', totalScore: 80.7, catalystEcho: false },
+    { symbol: 'YOUNGIN$', totalScore: 80.9, catalystEcho: false },
+  ];
+  for (const call of accepted) {
+    assert.equal(isSweetSpotCall(call, SWEET_SPOT), true, `${call.symbol} (${call.totalScore}) must pass`);
+  }
+
+  // Catalyst calls (even inside 64-80) and 81+ Organic blowoffs must be rejected:
+  const rejected = [
+    { symbol: 'Bubblegum', totalScore: 64.0, catalystEcho: true },
+    { symbol: 'Fine', totalScore: 75.9, catalystEcho: true },
+    { symbol: 'Shoe', totalScore: 77.3, catalystEcho: true },
+    { symbol: 'LowOrg', totalScore: 63.9, catalystEcho: false },
+    { symbol: 'EdgeHigh', totalScore: 81.0, catalystEcho: false },
+    { symbol: 'DELCAB', totalScore: 82.1, catalystEcho: false },
+    { symbol: 'GROKBIT', totalScore: 82.9, catalystEcho: false },
+    { symbol: 'HULKED', totalScore: 83.2, catalystEcho: false },
+    { symbol: 'ODDME', totalScore: 86.4, catalystEcho: false },
+  ];
+  for (const call of rejected) {
+    assert.equal(isSweetSpotCall(call, SWEET_SPOT), false, `${call.symbol} (${call.totalScore}, cat=${call.catalystEcho}) must be rejected`);
+  }
+});
+
+test('KintsugiReader reads only dispatched=1 rows from alert_call_log and derives exact supply', () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'kintsugi-paper-')), 'kintsugi.sqlite');
+  const db = new DatabaseSync(path);
+  db.exec(`
+    CREATE TABLE alert_call_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      mint TEXT NOT NULL,
+      symbol TEXT NOT NULL,
+      name TEXT NOT NULL DEFAULT '',
+      alerted_at REAL NOT NULL,
+      total_score REAL NOT NULL,
+      conviction_label TEXT NOT NULL DEFAULT '',
+      mcap_usd REAL NOT NULL,
+      usd_price REAL,
+      liquidity_usd REAL,
+      catalyst_echo INTEGER NOT NULL DEFAULT 0,
+      dispatched INTEGER NOT NULL DEFAULT 1
+    );
+    INSERT INTO alert_call_log (mint, symbol, name, alerted_at, total_score, conviction_label, mcap_usd, usd_price, liquidity_usd, catalyst_echo, dispatched) VALUES
+      ('DogMintpump', 'DOGCOIN', 'Dogcoin', 1794600000.5, 69.0, 'STRONG ORGANIC REVIVAL', 8899.692134, 8.899692134e-6, 4598.83, 0, 1),
+      ('SuppMintpump', 'SUPP', 'Suppressed', 1794600010.0, 72.0, 'HIGH CONVICTION REVIVAL', 7000.0, 7e-6, 3000.0, 0, 0),
+      ('TlmMintpump', 'TLM', 'TLM', 1794600020.0, 79.6, 'HIGH CONVICTION REVIVAL', 5376.386444, 5.682252641e-6, 1445.49, 0, 1),
+      ('CatMintpump', 'Fine', 'This Is Fine', 1794600030.0, 75.9, 'HIGH CONVICTION CATALYST', 16343.68, 1.782708e-5, 20478.88, 1, 1);
+  `);
+  db.close();
+
+  const reader = new KintsugiReader(path);
+  assert.equal(reader.maxAlertId(), 4);
+  const calls = reader.callsAfter(0);
+  // Suppressed row (id=2, dispatched=0) is never surfaced:
+  assert.deepEqual(calls.map(c => c.alertId), [1, 3, 4]);
+  assert.equal(calls[0]!.at, 1794600000500);
+  assert.ok(Math.abs(calls[0]!.supply! - 1_000_000_000) < 1, `DOGCOIN 1B supply: ${calls[0]!.supply}`);
+  assert.ok(Math.abs(calls[1]!.supply! - 946_171_663) < 10, `TLM burned supply: ${calls[1]!.supply}`);
+  assert.equal(laneOf(calls[0]!.convictionLabel, calls[0]!.totalScore), 'strong organic');
+  assert.equal(laneOf(calls[1]!.convictionLabel, calls[1]!.totalScore), 'high conviction');
+
+  const sweetCalls = calls.filter(c => isSweetSpotCall(c, SWEET_SPOT));
+  assert.deepEqual(sweetCalls.map(c => c.symbol), ['DOGCOIN', 'TLM']);
+  reader.close();
+});
+
+test('2.5% supply sizing on $10,000 capital models pump.fun virtual curve impact at entry and PumpSwap depth after graduation', () => {
+  const startCash = 10_000;
+  const solUsd = 69.68;
+  const callPrice = 8.899692134e-6;
+  const entryMcap = 8899.692134;
+  const supply = entryMcap / callPrice; // 1,000,000,000
+
+  // Entry on ungraduated pump.fun curve:
+  const entryVenue = estimateVenue({
+    priceUsd: callPrice,
+    liquidityUsd: 4598.83,
+    dexId: 'pumpfun',
+    mint: 'DogMintpump',
+    mcapUsd: entryMcap,
+    solUsd,
+  });
+  assert.ok(entryVenue.reserveBase !== null && entryVenue.reserveBase > 490_000_000 && entryVenue.reserveBase < 520_000_000, `virtual base: ${entryVenue.reserveBase}`);
+  assert.ok(entryVenue.reserveQuoteUsd !== null && entryVenue.reserveQuoteUsd > 2200 && entryVenue.reserveQuoteUsd < 2500, `real quote: ${entryVenue.reserveQuoteUsd}`);
+
+  const size = sizeCall({ callPrice, supply }, entryVenue, startCash, KINTSUGI_SIZING, FILLS);
+  assert.equal(size.skip, null);
+  assert.equal(size.by, 'supply');
+  assert.ok(Math.abs(size.tokens - 25_000_000) < 1e-3, '2.5% of 1B = 25M tokens');
+  assert.ok(size.spendUsd > 230 && size.spendUsd < 250, `realistic curve cost ~$239: ${size.spendUsd}`);
+
+  const T0 = Date.parse('2026-11-14T20:00:00Z');
+  const state = openPosition({ at: T0, callPrice, ...openSize(size), venue: entryVenue }, FILLS);
+  const cashAfterBuy = startCash - state.costUsd;
+  assert.ok(cashAfterBuy > 9750 && cashAfterBuy < 9770);
+
+  const line = boughtText({
+    symbol: 'DOGCOIN',
+    tokens: state.base,
+    ticketUsd: null,
+    supplyPct: 2.5,
+    costUsd: state.costUsd,
+    avgCost: state.avgCost,
+    callPrice,
+    solUsd,
+    poolImpact: true,
+    slippageBps: 100,
+    feeBps: 100,
+  });
+  assert.match(line, /^BOUGHT DOGCOIN · 25M tokens \(2\.5% of supply\)/);
+
+  // Seed assess tick at +15s so resting rungs (2.5x, 4x, 7x, 12x, 20x) are placed:
+  onAssess(state, T0 + RULES.assessMs, callPrice, null, FILLS, OWNER);
+
+  // DOGCOIN graduates onto PumpSwap and runs 22.37x ($199k MCap, $42k AMM liquidity):
+  const peakPrice = callPrice * 22.37;
+  const gradVenue = estimateVenue({
+    priceUsd: peakPrice,
+    liquidityUsd: 42_000,
+    dexId: 'pumpswap',
+    mint: 'DogMintpump',
+    mcapUsd: peakPrice * supply,
+    solUsd,
+  });
+  assert.equal(gradVenue.reserveQuoteUsd, 21_000);
+
+  const sales = onPrint(state, T0 + 10 * 60_000, peakPrice, FILLS, OWNER, gradVenue);
+  assert.deepEqual(sales.map(s => s.rungId), ['r2_5', 'r4', 'r7', 'r12', 'r20']);
+  const equityAfterRun = cashAfterBuy + state.realisedNet + markValue(state, peakPrice, FILLS);
+  assert.ok(equityAfterRun > 11_800, `equity compounds cleanly above $11.8k: ${equityAfterRun}`);
+});
+
+test('cash gate skips a 2.5% supply buy when available cash is below the required spend', () => {
+  const venue = estimateVenue({ priceUsd: 1.5e-5, liquidityUsd: 12_000, dexId: 'pumpswap', mint: 'MintApump', mcapUsd: 15_000, solUsd: 70 });
+  const short = sizeCall({ callPrice: 1.5e-5, supply: 1_000_000_000 }, venue, 150, KINTSUGI_SIZING, FILLS);
+  assert.equal(short.skip, 'cash');
+});
+
+test('incrementalFlow integrates sell-heavy 5m windows into negative netFlow for 30m dead-tape invalidation', () => {
+  const T0 = Date.parse('2026-11-14T21:00:00Z');
+  const state = openPosition({ at: T0, callPrice: 1e-5, tokens: 25_000_000 }, FILLS);
+  onAssess(state, T0 + RULES.assessMs, 1e-5, null, FILLS, OWNER);
+
+  // Simulate 5-second ticks over 30 minutes of a slow sell-heavy bleed (-10% price, 20% buys / 80% sells):
+  let spot = 1e-5;
+  for (let at = T0 + 5_000; at <= T0 + 30 * 60_000; at += 5_000) {
+    spot = 1e-5 * (1 - 0.10 * ((at - T0) / (30 * 60_000)));
+    const flow = incrementalFlow({ at, vol5mUsd: 600, buys5m: 2, sells5m: 8 }, state.lastSpotAt);
+    onPrint(state, at, spot, FILLS, OWNER, undefined, flow);
+  }
+  assert.ok(state.netFlow < -2_000, `negative cumulative netFlow: ${state.netFlow}`);
+  const sales = onAssess(state, T0 + 30 * 60_000 + RULES.assessMs, spot, null, FILLS, OWNER);
+  assert.equal(sales.length, 1);
+  assert.equal(sales[0]!.reason, '30m dead-tape invalidation');
+  assert.equal(state.closed, true);
+});
