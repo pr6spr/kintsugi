@@ -51,6 +51,7 @@ STOPWORDS: frozenset[str] = frozenset(
         "returns", "only", "ever", "never", "some", "same", "such", "than", "then",
         "them", "they", "were", "also", "even", "still", "last", "long", "great",
         "little", "own", "right", "high", "small", "large", "early", "young",
+        "again", "once", "always", "going", "gonna",
     }
 )
 

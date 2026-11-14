@@ -375,6 +375,7 @@ class RevivalWatcher:
         self,
         snap: TokenSnapshot,
         now_ts: float,
+        armed_mcap: float = 0.0,
     ) -> str | None:
         """
         Final 10-CU swap-tape anti-PnD check executed ONLY once a Sniper setup has
@@ -383,7 +384,9 @@ class RevivalWatcher:
              below the highest meaningful swap execution price in the last 15 minutes
              (e.g. bundled pump to $25k crashing back under $10k).
           2) Rejects sniper flip-ring churn (`sniper_flip_churn`) where >=30% of
-             distinct 5m buyer wallets have already sold inside the same 5m window.
+             distinct 5m buyer wallets have already sold inside the same 5m window,
+             UNLESS >=12 net-accumulating holders (`buyers - sellers`) remain AND
+             MCap expanded >=1.05x above `armed_mcap` (MEV-sandwiched stampedes like WOULD/SHIT).
         """
         swaps, ok = await self._birdeye.get_recent_swaps(snap.mint, limit=50)
         if not ok:
@@ -425,7 +428,16 @@ class RevivalWatcher:
             sellers = {s.owner for s in win_5m if s.side == "sell"}
             if len(buyers) >= 6:
                 flippers = buyers & sellers
-                if (len(flippers) / len(buyers)) >= self._cfg.sniper_max_flipper_buyer_ratio:
+                net_holders = len(buyers - sellers)
+                held_expansion = (snap.mcap / armed_mcap) if armed_mcap > 0.0 else 1.0
+                is_mev_stampede = (
+                    net_holders >= self._cfg.sniper_stampede_min_net_buyers
+                    and held_expansion >= self._cfg.sniper_stampede_min_hold_expansion
+                )
+                if (
+                    not is_mev_stampede
+                    and (len(flippers) / len(buyers)) >= self._cfg.sniper_max_flipper_buyer_ratio
+                ):
                     return "sniper_flip_churn"
 
         return None
@@ -840,6 +852,15 @@ class RevivalWatcher:
             if self._cfg.sniper_mode
             else req_buyers
         )
+        desired_buyers = target_buyers
+        if self._cfg.sniper_mode:
+            if snap.mcap > self._cfg.sniper_mid_mcap_threshold_usd:
+                desired_buyers = max(desired_buyers, self._cfg.sniper_mid_mcap_min_buyers)
+            if (
+                net_buy_5m >= self._cfg.sniper_stampede_min_net_inflow_usd
+                and snap.buy_skew_5m < self._cfg.sniper_min_buy_skew
+            ):
+                desired_buyers = max(desired_buyers, self._cfg.sniper_stampede_min_net_buyers)
         wallet_tape_unavailable = not self._birdeye.enabled
 
         # Case A: Candidate was lazily enrolled at 0 CUs (`silence_verified == False`)
@@ -865,11 +886,11 @@ class RevivalWatcher:
                 wc.silence_verified = True
 
         # Case B: Silence was ALREADY verified (`silence_verified == True`), but Jupiter's
-        # `numOrganicBuyers` lags at 0 on an ungraduated curve while traders/buys >= target_buyers
+        # `numOrganicBuyers` lags below `desired_buyers` on an ungraduated curve while traders/buys >= desired_buyers
         # -> count recent unique buyers on the swap tape WITHOUT re-checking silence against watchlist trades!
         elif (
-            max(snap.num_organic_buyers_5m, wc.tape_unique_buyers) < target_buyers
-            and (snap.num_traders_5m >= target_buyers or snap.num_buys_5m >= target_buyers)
+            max(snap.num_organic_buyers_5m, wc.tape_unique_buyers) < desired_buyers
+            and (snap.num_traders_5m >= desired_buyers or snap.num_buys_5m >= desired_buyers)
         ):
             # CU guard: if already shadow-logged, do not repeatedly burn 10-CU swap polls on sub-Sniper volume
             already_shadow = (
@@ -883,6 +904,7 @@ class RevivalWatcher:
             )
             stair_ok = (
                 not wc.catalyst_echo
+                and snap.mcap <= self._cfg.sniper_zero_sell_max_mcap_usd
                 and snap.buy_skew_5m >= self._cfg.sniper_zero_sell_min_skew
                 and net_buy_5m >= self._cfg.sniper_zero_sell_min_net_inflow_organic_usd
             )
@@ -901,7 +923,7 @@ class RevivalWatcher:
                     wallet_tape_unavailable = True
 
         effective_buyers = max(snap.num_organic_buyers_5m, wc.tape_unique_buyers)
-        if effective_buyers < target_buyers and wallet_tape_unavailable:
+        if effective_buyers < desired_buyers and wallet_tape_unavailable:
             if snap.num_traders_5m >= req_buyers and snap.num_net_buyers_5m >= req_buyers:
                 effective_buyers = min(snap.num_traders_5m, snap.num_net_buyers_5m)
             elif (
@@ -1020,7 +1042,9 @@ class RevivalWatcher:
                 return False
 
         if self._cfg.sniper_mode:
-            tape_reject = await self.verify_pre_fire_tape(snap, now_ts)
+            tape_reject = await self.verify_pre_fire_tape(
+                snap, now_ts, armed_mcap=wc.armed_mcap
+            )
             if tape_reject is not None:
                 wc.armed_at_ts = 0.0
                 wc.armed_mcap = 0.0
@@ -1064,7 +1088,7 @@ class RevivalWatcher:
             breakdown=breakdown,
             effective_buyers_5m=effective_buyers,
             now_ts=now_ts,
-            score_version="v5.1" if self._cfg.sniper_mode else "v2",
+            score_version="v5.2" if self._cfg.sniper_mode else "v2",
             dispatched=True,
             suppressed_reason="",
         )
@@ -1114,19 +1138,37 @@ class RevivalWatcher:
         ):
             return "parabolic_blowoff_5m"
 
-        if (
-            snap.price_change_5m < self._cfg.sniper_min_price_change_5m_pct
-            and expansion < self._cfg.sniper_min_mcap_expansion
-        ):
-            return "weak_5m_impulse"
+        if not is_armed_window:
+            if snap.price_change_5m < self._cfg.sniper_min_price_change_5m_pct:
+                return "weak_5m_impulse"
+        else:
+            if (
+                snap.price_change_5m < 8.0
+                and expansion < self._cfg.sniper_min_mcap_expansion
+            ):
+                return "weak_5m_impulse"
+
+        is_mid_mcap_entry = (
+            not is_armed_window and snap.mcap > self._cfg.sniper_mid_mcap_threshold_usd
+        )
+        if is_mid_mcap_entry:
+            if (
+                snap.price_change_1h > self._cfg.sniper_mid_mcap_max_1h_change_pct
+                and snap.price_change_5m < (0.45 * snap.price_change_1h)
+            ):
+                return "late_1h_extension"
 
         req_buy = (
             self._cfg.sniper_min_buy_vol_catalyst_usd
             if wc.catalyst_echo
             else self._cfg.sniper_min_buy_vol_organic_usd
         )
+        if is_mid_mcap_entry:
+            req_buy = max(req_buy, self._cfg.sniper_mid_mcap_min_buy_vol_usd)
+
         is_zero_sell_stairstep = (
             not wc.catalyst_echo
+            and (is_armed_window or snap.mcap <= self._cfg.sniper_zero_sell_max_mcap_usd)
             and snap.buy_skew_5m >= self._cfg.sniper_zero_sell_min_skew
             and net_buy_5m >= self._cfg.sniper_zero_sell_min_net_inflow_organic_usd
         )
@@ -1146,6 +1188,8 @@ class RevivalWatcher:
             if wc.catalyst_echo
             else self._cfg.sniper_min_buyers_organic
         )
+        if is_mid_mcap_entry:
+            req_buyers = max(req_buyers, self._cfg.sniper_mid_mcap_min_buyers)
         if effective_buyers < req_buyers:
             return "insufficient_buyers"
 
@@ -1161,12 +1205,18 @@ class RevivalWatcher:
         if snap.top_holders_pct > self._cfg.sniper_max_top_holders_pct:
             return "bundled_top_holders"
 
-        # Clean Accumulation Skew Guard (blocks 64%-71% mid-distribution churn where snipers are already dumping):
-        min_sniper_skew = (
-            max(0.68, self._cfg.sniper_min_buy_skew - 0.06)
-            if is_armed_window
-            else self._cfg.sniper_min_buy_skew
+        # Clean Accumulation Skew Guard (blocks 64%-71% mid-distribution churn on small/medium flow,
+        # while allowing >=62% skew on high-dollar >=12-buyer stampedes sandwiched by MEV bots):
+        is_stampede_skew_exempt = (
+            net_buy_5m >= self._cfg.sniper_stampede_min_net_inflow_usd
+            and effective_buyers >= self._cfg.sniper_stampede_min_net_buyers
         )
+        if is_stampede_skew_exempt:
+            min_sniper_skew = self._cfg.sniper_stampede_min_buy_skew
+        elif is_armed_window:
+            min_sniper_skew = max(0.68, self._cfg.sniper_min_buy_skew - 0.06)
+        else:
+            min_sniper_skew = self._cfg.sniper_min_buy_skew
         if snap.buy_skew_5m < min_sniper_skew:
             return "heavy_sell_distribution"
 
@@ -1273,7 +1323,7 @@ class RevivalWatcher:
             breakdown=breakdown,
             effective_buyers_5m=effective_buyers,
             now_ts=now_ts,
-            score_version="v5.1",
+            score_version="v5.2",
             dispatched=False,
             suppressed_reason=reason,
         )

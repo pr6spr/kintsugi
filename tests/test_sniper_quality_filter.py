@@ -602,7 +602,7 @@ async def test_v4_fixes_longuro_self_disarm_fading_hold_nicki_inflow_and_organic
         now_ts=t0,
     )
 
-    # 4) NICKI zero-sell Organic stair-step ($613 buy / $0 sell = 100% skew, +$613 net >= $600) -> arms!
+    # 4) NICKI zero-sell Organic stair-step ($780 buy / $0 sell = 100% skew, +$780 net >= $750) -> arms!
     nicki_arm = TokenSnapshot(
         mint="NickiZeroSellMint",
         symbol="NICKI",
@@ -613,8 +613,8 @@ async def test_v4_fixes_longuro_self_disarm_fading_hold_nicki_inflow_and_organic
         created_at_ts=t0 - 19 * 86400.0,
         launchpad="pump.fun",
         holder_count=586,
-        vol_5m=613.0,
-        buy_vol_5m=613.0,
+        vol_5m=780.0,
+        buy_vol_5m=780.0,
         sell_vol_5m=0.0,
         num_organic_buyers_5m=5,
         price_change_5m=24.0,
@@ -673,8 +673,8 @@ async def test_v4_fixes_longuro_self_disarm_fading_hold_nicki_inflow_and_organic
         created_at_ts=t0 - 19 * 86400.0,
         launchpad="pump.fun",
         holder_count=588,
-        vol_5m=690.0,
-        buy_vol_5m=690.0,
+        vol_5m=840.0,
+        buy_vol_5m=840.0,
         sell_vol_5m=0.0,
         num_organic_buyers_5m=6,
         price_change_5m=28.0,
@@ -700,7 +700,7 @@ async def test_v4_fixes_longuro_self_disarm_fading_hold_nicki_inflow_and_organic
     ) as cur:
         log_rows = {r[0]: r for r in await cur.fetchall()}
 
-    assert log_rows["LonguroMint"][1] == "v5.1"
+    assert log_rows["LonguroMint"][1] == "v5.2"
     assert log_rows["LonguroMint"][2] == 1
     assert log_rows["LonguroMint"][4] > 0.0
     assert log_rows["NickiZeroSellMint"][2] == 1
@@ -933,7 +933,7 @@ async def test_v5_1_gta_20k_cap_no_holder_or_devmints_cap_and_txs_cu_fallback(
     assert cfg.sniper_min_holders_organic == 0
     assert cfg.sniper_min_holders_catalyst == 0
     assert cfg.sniper_max_solo_dev_mints == 0
-    assert cfg.sniper_zero_sell_min_net_inflow_organic_usd == 500.0
+    assert cfg.sniper_zero_sell_min_net_inflow_organic_usd == 750.0
 
     store = StateStore(db_file)
     await store.open()
@@ -998,7 +998,7 @@ async def test_v5_1_gta_20k_cap_no_holder_or_devmints_cap_and_txs_cu_fallback(
             return [], False
         return [
             SwapEvent(f"b{i}", t0 + 1.0 + i, 150.0, "buy", f"Buyer{i}", 0.0000145)
-            for i in range(6)
+            for i in range(7)
         ], True
 
     async def fake_rpc_swaps(
@@ -1057,7 +1057,7 @@ async def test_v5_1_gta_20k_cap_no_holder_or_devmints_cap_and_txs_cu_fallback(
         vol_1h=1650.0,
         vol_6h=1650.0,
         vol_24h=1650.0,
-        num_organic_buyers_5m=6,
+        num_organic_buyers_5m=7,
         price_change_5m=65.0,
         price_change_1h=65.0,
     )
@@ -1081,12 +1081,12 @@ async def test_v5_1_gta_20k_cap_no_holder_or_devmints_cap_and_txs_cu_fallback(
         holder_count=18,
         top_holders_pct=21.0,
         dev_mints=420,
-        vol_5m=540.0,
-        buy_vol_5m=540.0,
-        sell_vol_5m=0.0,  # $540 >= $500 zero-sell stair-step!
-        vol_1h=540.0,
-        vol_6h=540.0,
-        vol_24h=540.0,
+        vol_5m=780.0,
+        buy_vol_5m=780.0,
+        sell_vol_5m=0.0,  # $780 >= $750 zero-sell stair-step (<= $8k MCap)!
+        vol_1h=780.0,
+        vol_6h=780.0,
+        vol_24h=780.0,
         num_organic_buyers_5m=0,
         num_traders_5m=6,
         num_net_buyers_5m=6,
@@ -1147,6 +1147,331 @@ async def test_v5_1_gta_20k_cap_no_holder_or_devmints_cap_and_txs_cu_fallback(
     fired = await watcher.poll_once(now_ts=t0 + 52.0)
     assert fired == 2
     assert set(dispatched) == {gta_mint, "DcycUngraduatedMint"}
+
+    await jup.close()
+    await be.close()
+    await rpc.close()
+    await store.close()
+
+
+@pytest.mark.asyncio
+async def test_v5_2_mev_stampede_exemptions_and_mid_mcap_momentum_guards(
+    tmp_path: Path,
+) -> None:
+    from src.catalyst_detector import extract_keywords
+
+    # 'again' filler word stripped so 'Ah shit, here we go again.' does not match 'again' copycat bursts
+    assert "again" not in extract_keywords("SHIT", "Ah shit, here we go again.")
+
+    db_file = tmp_path / "v5_2.sqlite"
+    cfg = ScannerConfig(db_path=db_file)
+    store = StateStore(db_file)
+    await store.open()
+
+    gate = AsyncRateGate(4, 20.0)
+    jup = JupiterClient(SecretStr(""), gate)
+    be = BirdeyeClient(SecretStr("test-be"), gate, BirdeyeCuGovernor(store))
+    rpc = SolanaRpcFallback(SecretStr(""), gate)
+    cat = CatalystDetector(cfg, store)
+
+    dispatched: list[str] = []
+
+    async def on_alert(
+        wc: WatchedCandidate, _s: TokenSnapshot, _b: RevivalScoreBreakdown
+    ) -> bool:
+        dispatched.append(wc.mint)
+        return True
+
+    watcher = RevivalWatcher(cfg, store, jup, be, rpc, cat, on_alert=on_alert)
+    t0 = 1_800_700_000.0
+
+    swaps_map: dict[str, list[SwapEvent]] = {}
+
+    async def fake_swaps(mint: str, limit: int = 50, offset: int = 0) -> tuple[list[SwapEvent], bool]:
+        return swaps_map.get(mint, [SwapEvent("w0", t0 - 1.0, 200.0, "buy", "InitW", 0.000007)]), True
+
+    be.get_recent_swaps = fake_swaps  # type: ignore[method-assign]
+
+    # 1) Rejections for v5.1 leaks:
+    #  a) CJ flat +0.6% 5m despite prior baseline expansion (weak_5m_impulse)
+    cj_idle = TokenSnapshot(
+        mint="CjFlatMint",
+        symbol="CJ",
+        name="CJ",
+        mcap=2452.0,
+        liquidity=2600.0,
+        usd_price=0.00000245,
+        created_at_ts=t0 - 90 * 86400.0,
+        launchpad="pump.fun",
+        vol_5m=0.0,
+        vol_1h=0.0,
+        vol_24h=0.0,
+    )
+    await watcher.enroll_candidate(
+        cj_idle,
+        age_minutes=129600.0,
+        is_proactive_dormant=True,
+        forced_keyword="johnson",
+        forced_burst_count=4,
+        og_rank=1,
+        now_ts=t0,
+    )
+    cj_flat = TokenSnapshot(
+        mint="CjFlatMint",
+        symbol="CJ",
+        name="CJ",
+        mcap=4271.0,  # 1.74x baseline expansion, but +0.6% 5m!
+        liquidity=3800.0,
+        usd_price=0.00000427,
+        created_at_ts=t0 - 90 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=316,
+        top_holders_pct=28.7,
+        vol_5m=645.0,
+        buy_vol_5m=645.0,
+        sell_vol_5m=0.0,
+        vol_1h=645.0,
+        vol_24h=645.0,
+        num_organic_buyers_5m=8,
+        price_change_5m=0.6,
+        price_change_1h=70.0,
+    )
+    await watcher.enroll_candidate(cj_flat, age_minutes=129600.0, now_ts=t0 + 20.0)
+
+    #  b) Buffape $507 (< $750) stair-step -> insufficient_buy_vol
+    buffape = TokenSnapshot(
+        mint="BuffapeThinStair",
+        symbol="BUFFAPE",
+        name="Buffape",
+        mcap=5153.0,
+        liquidity=4100.0,
+        usd_price=0.00000515,
+        created_at_ts=t0 - 24 * 3600.0,
+        launchpad="pump.fun",
+        holder_count=330,
+        top_holders_pct=26.9,
+        vol_5m=507.0,
+        buy_vol_5m=507.0,
+        sell_vol_5m=0.0,
+        vol_1h=507.0,
+        vol_24h=507.0,
+        num_organic_buyers_5m=7,
+        price_change_5m=28.8,
+        price_change_1h=48.1,
+    )
+    await watcher.enroll_candidate(buffape, age_minutes=1440.0, now_ts=t0 + 21.0)
+
+    #  c) Bubblegum $586 (< $1,200) at $11,988 (> $10k) -> insufficient_buy_vol
+    bubblegum = TokenSnapshot(
+        mint="BubblegumThinMid",
+        symbol="BUBBLE",
+        name="Bubblegum",
+        mcap=11988.0,
+        liquidity=7800.0,
+        usd_price=0.00001198,
+        created_at_ts=t0 - 34 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=219,
+        top_holders_pct=24.2,
+        vol_5m=586.0,
+        buy_vol_5m=586.0,
+        sell_vol_5m=0.0,
+        vol_1h=586.0,
+        vol_24h=586.0,
+        num_organic_buyers_5m=13,
+        price_change_5m=16.8,
+        price_change_1h=24.0,
+    )
+    await watcher.enroll_candidate(
+        bubblegum,
+        age_minutes=48960.0,
+        forced_keyword="princess",
+        forced_burst_count=4,
+        og_rank=1,
+        now_ts=t0 + 22.0,
+    )
+
+    #  d) CHROME 5 (< 7) buyers at $17,648 (> $10k) -> insufficient_buyers
+    swaps_map["Chrome5BuyersMid"] = [
+        SwapEvent(f"cb{i}", t0 + 10.0 + i, 260.0, "buy", f"CB{i}", 0.0000176) for i in range(5)
+    ]
+    chrome = TokenSnapshot(
+        mint="Chrome5BuyersMid",
+        symbol="CHROME",
+        name="Chrome",
+        mcap=17648.0,
+        liquidity=10500.0,
+        usd_price=0.0000176,
+        created_at_ts=t0 - 22 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=1176,
+        top_holders_pct=26.1,
+        vol_5m=1306.0,
+        buy_vol_5m=1306.0,
+        sell_vol_5m=0.0,
+        vol_1h=1306.0,
+        vol_24h=1306.0,
+        num_organic_buyers_5m=5,
+        price_change_5m=56.9,
+        price_change_1h=68.5,
+    )
+    await watcher.enroll_candidate(chrome, age_minutes=31680.0, now_ts=t0 + 23.0)
+
+    #  e) GI +319.3% 1h exhausted top at $14,775 (> $10k, chg5m=52.9% < 0.45*319.3%) -> late_1h_extension
+    gi_late = TokenSnapshot(
+        mint="GiLate1hTop",
+        symbol="GI",
+        name="GI",
+        mcap=14775.0,
+        liquidity=9400.0,
+        usd_price=0.0000147,
+        created_at_ts=t0 - 25 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=100,
+        top_holders_pct=25.0,
+        vol_5m=1438.0,
+        buy_vol_5m=1438.0,
+        sell_vol_5m=200.0,
+        vol_1h=1638.0,
+        vol_24h=1638.0,
+        num_organic_buyers_5m=20,
+        price_change_5m=52.9,
+        price_change_1h=319.3,
+    )
+    await watcher.enroll_candidate(gi_late, age_minutes=36000.0, now_ts=t0 + 24.0)
+
+    # 2) Winners that MUST arm and dispatch:
+    #  a) SHIT/WOULD MEV-sandwiched stampede: 63.8% gross skew (net_buy=$1,311 >= $1,200, 26 net buyers >= 12)
+    #     and 14/40 (35% >= 30%) MEV flippers on pre-fire tape while expanding $7,231 -> $9,049 (+25%)!
+    shit_swaps = [
+        SwapEvent(f"nb{i}", t0 + 15.0 + i * 0.2, 80.0, "buy", f"NetHolder{i}", 0.0000072)
+        for i in range(26)
+    ] + [
+        SwapEvent(f"mb{i}", t0 + 16.0 + i * 0.2, 65.0, "buy", f"MevBot{i}", 0.0000072)
+        for i in range(14)
+    ] + [
+        SwapEvent(f"ms{i}", t0 + 19.0 + i * 0.2, 65.0, "sell", f"MevBot{i}", 0.0000073)
+        for i in range(14)
+    ]
+    swaps_map["ShitStampedeMint"] = shit_swaps
+    shit_arm = TokenSnapshot(
+        mint="ShitStampedeMint",
+        symbol="SHIT",
+        name="Ah shit here we go again",
+        mcap=7231.0,
+        liquidity=5500.0,
+        usd_price=0.00000723,
+        created_at_ts=t0 - 30 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=19,
+        top_holders_pct=19.8,
+        vol_5m=4745.0,
+        buy_vol_5m=3028.0,
+        sell_vol_5m=1717.0,  # 63.8% skew (>= 62% stampede floor), +$1,311 net inflow!
+        vol_1h=4745.0,
+        vol_24h=4745.0,
+        num_organic_buyers_5m=0,
+        num_traders_5m=40,
+        num_buys_5m=40,
+        num_sells_5m=14,
+        price_change_5m=41.2,
+        price_change_1h=41.2,
+    )
+    await watcher.enroll_candidate(shit_arm, age_minutes=43200.0, now_ts=t0 + 25.0)
+    assert watcher._ring["ShitStampedeMint"].armed_at_ts == t0 + 25.0
+
+    #  b) PREDICTOOR fresh >$10k Stage-1 breakout ($13,832, $1,578 buy, 7 buyers, +59.2% 5m / +68.5% 1h)
+    swaps_map["PredictoorMidWinner"] = [
+        SwapEvent(f"pb{i}", t0 + 20.0 + i, 225.0, "buy", f"PredBuyer{i}", 0.0000138)
+        for i in range(7)
+    ]
+    pred_arm = TokenSnapshot(
+        mint="PredictoorMidWinner",
+        symbol="PREDICTOOR",
+        name="Predictoor",
+        mcap=13832.0,
+        liquidity=8900.0,
+        usd_price=0.00001383,
+        created_at_ts=t0 - 4 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=112,
+        top_holders_pct=26.4,
+        vol_5m=1848.0,
+        buy_vol_5m=1578.0,
+        sell_vol_5m=270.0,
+        vol_1h=1848.0,
+        vol_24h=1848.0,
+        num_organic_buyers_5m=7,
+        price_change_5m=59.2,
+        price_change_1h=68.5,
+    )
+    await watcher.enroll_candidate(pred_arm, age_minutes=5760.0, now_ts=t0 + 26.0)
+    assert watcher._ring["PredictoorMidWinner"].armed_at_ts == t0 + 26.0
+
+    shit_confirm = TokenSnapshot(
+        mint="ShitStampedeMint",
+        symbol="SHIT",
+        name="Ah shit here we go again",
+        mcap=9049.0,  # 1.25x >= 1.05x armed expansion!
+        liquidity=6800.0,
+        usd_price=0.00000905,
+        created_at_ts=t0 - 30 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=38,
+        top_holders_pct=21.0,
+        vol_5m=6200.0,
+        buy_vol_5m=4100.0,
+        sell_vol_5m=2100.0,
+        num_organic_buyers_5m=0,
+        num_traders_5m=45,
+        num_buys_5m=45,
+        num_sells_5m=14,
+        price_change_5m=76.0,
+        price_change_1h=76.0,
+    )
+    pred_confirm = TokenSnapshot(
+        mint="PredictoorMidWinner",
+        symbol="PREDICTOOR",
+        name="Predictoor",
+        mcap=16400.0,
+        liquidity=10200.0,
+        usd_price=0.0000164,
+        created_at_ts=t0 - 4 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=128,
+        top_holders_pct=25.8,
+        vol_5m=2400.0,
+        buy_vol_5m=2100.0,
+        sell_vol_5m=300.0,
+        num_organic_buyers_5m=9,
+        price_change_5m=88.0,
+        price_change_1h=95.0,
+    )
+
+    async def fake_by_mints(_m: list[str]) -> dict[str, TokenSnapshot]:
+        return {
+            "ShitStampedeMint": shit_confirm,
+            "PredictoorMidWinner": pred_confirm,
+        }
+
+    jup.get_by_mints = fake_by_mints  # type: ignore[method-assign]
+    fired = await watcher.poll_once(now_ts=t0 + 72.0)
+    assert fired == 2
+    assert set(dispatched) == {"ShitStampedeMint", "PredictoorMidWinner"}
+
+    assert store._db is not None
+    async with store._db.execute(
+        "SELECT mint, dispatched, suppressed_reason FROM alert_call_log"
+    ) as cur:
+        res_map = {r[0]: (r[1], r[2]) for r in await cur.fetchall()}
+
+    assert res_map["CjFlatMint"] == (0, "weak_5m_impulse")
+    assert res_map["BuffapeThinStair"] == (0, "insufficient_buy_vol")
+    assert res_map["BubblegumThinMid"] == (0, "insufficient_buy_vol")
+    assert res_map["Chrome5BuyersMid"] == (0, "insufficient_buyers")
+    assert res_map["GiLate1hTop"] == (0, "late_1h_extension")
+    assert res_map["ShitStampedeMint"] == (1, "")
+    assert res_map["PredictoorMidWinner"] == (1, "")
 
     await jup.close()
     await be.close()
