@@ -100,11 +100,11 @@ class ScannerConfig(BaseModel):
     sniper_max_mcap_organic_usd: float = 20000.0
     sniper_max_mcap_catalyst_usd: float = 20000.0
     sniper_min_buy_vol_organic_usd: float = 900.0
-    sniper_min_buy_vol_catalyst_usd: float = 550.0
+    sniper_min_buy_vol_catalyst_usd: float = 900.0
     sniper_min_net_inflow_organic_usd: float = 550.0
-    sniper_min_net_inflow_catalyst_usd: float = 375.0
+    sniper_min_net_inflow_catalyst_usd: float = 550.0
     sniper_min_buyers_organic: int = 5
-    sniper_min_buyers_catalyst: int = 4
+    sniper_min_buyers_catalyst: int = 5
     sniper_min_holders_organic: int = 0
     sniper_min_holders_catalyst: int = 0
     sniper_max_top_holders_pct: float = 34.0
@@ -142,6 +142,7 @@ class ScannerConfig(BaseModel):
     sniper_max_flipper_buyer_ratio: float = 0.30
     sniper_armed_max_mcap_usd: float = 26000.0
     sniper_min_alert_score: float = 64.0
+    sniper_min_catalyst_alert_score: float = 72.0
 
     # Rate limits & Birdeye Lite CU governor (2.40M / 30d < 2.50M cap)
     jupiter_max_rps: float = 7.0
@@ -246,11 +247,11 @@ class ScannerConfig(BaseModel):
             sniper_max_mcap_organic_usd=_env_float("SNIPER_MAX_MCAP_ORGANIC_USD", 20000.0),
             sniper_max_mcap_catalyst_usd=_env_float("SNIPER_MAX_MCAP_CATALYST_USD", 20000.0),
             sniper_min_buy_vol_organic_usd=_env_float("SNIPER_MIN_BUY_VOL_ORGANIC_USD", 900.0),
-            sniper_min_buy_vol_catalyst_usd=_env_float("SNIPER_MIN_BUY_VOL_CATALYST_USD", 550.0),
+            sniper_min_buy_vol_catalyst_usd=_env_float("SNIPER_MIN_BUY_VOL_CATALYST_USD", 900.0),
             sniper_min_net_inflow_organic_usd=_env_float("SNIPER_MIN_NET_INFLOW_ORGANIC_USD", 550.0),
-            sniper_min_net_inflow_catalyst_usd=_env_float("SNIPER_MIN_NET_INFLOW_CATALYST_USD", 375.0),
+            sniper_min_net_inflow_catalyst_usd=_env_float("SNIPER_MIN_NET_INFLOW_CATALYST_USD", 550.0),
             sniper_min_buyers_organic=_env_int("SNIPER_MIN_BUYERS_ORGANIC", 5),
-            sniper_min_buyers_catalyst=_env_int("SNIPER_MIN_BUYERS_CATALYST", 4),
+            sniper_min_buyers_catalyst=_env_int("SNIPER_MIN_BUYERS_CATALYST", 5),
             sniper_min_holders_organic=_env_int("SNIPER_MIN_HOLDERS_ORGANIC", 0),
             sniper_min_holders_catalyst=_env_int("SNIPER_MIN_HOLDERS_CATALYST", 0),
             sniper_max_top_holders_pct=_env_float("SNIPER_MAX_TOP_HOLDERS_PCT", 34.0),
@@ -288,6 +289,7 @@ class ScannerConfig(BaseModel):
             sniper_max_flipper_buyer_ratio=_env_float("SNIPER_MAX_FLIPPER_BUYER_RATIO", 0.30),
             sniper_armed_max_mcap_usd=_env_float("SNIPER_ARMED_MAX_MCAP_USD", 26000.0),
             sniper_min_alert_score=_env_float("SNIPER_MIN_ALERT_SCORE", 64.0),
+            sniper_min_catalyst_alert_score=_env_float("SNIPER_MIN_CATALYST_ALERT_SCORE", 72.0),
             birdeye_daily_cu_budget=_env_int("BIRDEYE_DAILY_CU_BUDGET", 80000),
             birdeye_screener_daily_cu=_env_int("BIRDEYE_SCREENER_DAILY_CU", 40000),
             birdeye_turbo_daily_cu=_env_int("BIRDEYE_TURBO_DAILY_CU", 12000),

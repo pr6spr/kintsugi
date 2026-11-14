@@ -1120,7 +1120,7 @@ class RevivalWatcher:
             breakdown=breakdown,
             effective_buyers_5m=effective_buyers,
             now_ts=now_ts,
-            score_version="v5.2" if self._cfg.sniper_mode else "v2",
+            score_version="v5.3" if self._cfg.sniper_mode else "v2",
             dispatched=True,
             suppressed_reason="",
         )
@@ -1330,7 +1330,12 @@ class RevivalWatcher:
                 ):
                     return "og_volume_split"
 
-        if breakdown.total_score < self._cfg.sniper_min_alert_score:
+        min_req_score = (
+            self._cfg.sniper_min_catalyst_alert_score
+            if wc.catalyst_echo
+            else self._cfg.sniper_min_alert_score
+        )
+        if breakdown.total_score < min_req_score:
             return "score_below_sniper_min"
 
         return None
@@ -1358,7 +1363,7 @@ class RevivalWatcher:
             breakdown=breakdown,
             effective_buyers_5m=effective_buyers,
             now_ts=now_ts,
-            score_version="v5.2",
+            score_version="v5.3",
             dispatched=False,
             suppressed_reason=reason,
         )

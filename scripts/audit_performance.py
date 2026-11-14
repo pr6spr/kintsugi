@@ -174,50 +174,12 @@ def parse_armed_events(since_ts: float) -> list[dict[str, Any]]:
     return events
 
 
-async def fetch_ohlcv_stats(
-    client: httpx.AsyncClient,
-    gate: AsyncRateGate,
-    api_key: str,
-    mint: str,
+def _summarize_candle_series(
+    use_candles: list[dict[str, float | int]],
     start_ts: float,
-    scan_price: float,
     scan_mcap: float,
-    now_ts: float,
+    supply_est: float,
 ) -> dict[str, Any]:
-    if not api_key:
-        return {}
-    supply_est = (
-        (scan_mcap / scan_price)
-        if (scan_price and scan_price > 0)
-        else 1_000_000_000.0
-    )
-    params = {
-        "address": mint,
-        "type": "1m",
-        "time_from": int(start_ts - 60),
-        "time_to": int(now_ts + 60),
-    }
-    headers = {
-        "X-API-KEY": api_key,
-        "x-chain": "solana",
-        "Accept": "application/json",
-    }
-    async with gate.acquire():
-        try:
-            resp = await client.get(
-                "https://public-api.birdeye.so/defi/ohlcv",
-                params=params,
-                headers=headers,
-            )
-            if resp.status_code != 200:
-                return {"err": f"http_{resp.status_code}"}
-            items = ((resp.json() or {}).get("data") or {}).get("items") or []
-        except Exception as exc:
-            return {"err": type(exc).__name__}
-
-    inc_candles = [c for c in items if int(c.get("unixTime", 0)) >= int(start_ts) - 59]
-    strict_post = [c for c in items if int(c.get("unixTime", 0)) >= int(start_ts)]
-    use_candles = strict_post if strict_post else inc_candles
     if not use_candles:
         return {"candles": 0}
 
@@ -281,6 +243,142 @@ async def fetch_ohlcv_stats(
         "x_15m": (c_15m * supply_est / max(1.0, scan_mcap)) if c_15m is not None else None,
         "x_30m": (c_30m * supply_est / max(1.0, scan_mcap)) if c_30m is not None else None,
     }
+
+
+async def fetch_dex_gecko_fallback(
+    client: httpx.AsyncClient,
+    dex_gate: AsyncRateGate,
+    mint: str,
+    start_ts: float,
+    scan_price: float,
+    scan_mcap: float,
+    now_ts: float,
+) -> dict[str, Any]:
+    """Zero-CU fallback via DexScreener highest-liquidity pool + GeckoTerminal OHLCV.
+
+    Captures post-graduation PumpSwap/Raydium peaks (e.g. DOGCOIN 22.2x) even when
+    Birdeye daily CU is capped or Jupiter's spot quote is skewed by a $2 arb pool.
+    """
+    supply_est = (
+        (scan_mcap / scan_price)
+        if (scan_price and scan_price > 0)
+        else 1_000_000_000.0
+    )
+    pair_addr = ""
+    dex_now_mcap = 0.0
+    async with dex_gate.acquire():
+        try:
+            dx_resp = await client.get(
+                f"https://api.dexscreener.com/latest/dex/tokens/{mint}"
+            )
+            if dx_resp.status_code == 200:
+                pairs = [
+                    p
+                    for p in ((dx_resp.json() or {}).get("pairs") or [])
+                    if p.get("chainId") == "solana"
+                ]
+                pairs.sort(
+                    key=lambda p: float((p.get("liquidity") or {}).get("usd") or 0.0),
+                    reverse=True,
+                )
+                if pairs:
+                    top = pairs[0]
+                    liq_usd = float((top.get("liquidity") or {}).get("usd") or 0.0)
+                    if liq_usd >= 500.0:
+                        pair_addr = str(top.get("pairAddress") or "")
+                        dex_now_mcap = float(
+                            top.get("marketCap") or top.get("fdv") or 0.0
+                        )
+        except Exception:
+            pass
+
+    if not pair_addr:
+        return {"dex_now_mcap": dex_now_mcap} if dex_now_mcap > 0 else {}
+
+    agg = 1 if (now_ts - start_ts) <= 14400.0 else 5
+    async with dex_gate.acquire():
+        try:
+            gt_resp = await client.get(
+                f"https://api.geckoterminal.com/api/v2/networks/solana/pools/{pair_addr}/ohlcv/minute",
+                params={"aggregate": agg, "limit": 300, "currency": "usd"},
+            )
+            if gt_resp.status_code != 200:
+                return {"dex_now_mcap": dex_now_mcap}
+            raw_list = (
+                (((gt_resp.json() or {}).get("data") or {}).get("attributes") or {})
+                .get("ohlcv_list")
+                or []
+            )
+        except Exception:
+            return {"dex_now_mcap": dex_now_mcap}
+
+    # GeckoTerminal returns newest-first: [unix_ts, o, h, l, c, vol]
+    norm: list[dict[str, float | int]] = []
+    slop = 59 if agg == 1 else 299
+    for row in reversed(raw_list):
+        if len(row) >= 5 and int(row[0]) >= int(start_ts) - slop:
+            norm.append(
+                {
+                    "unixTime": int(row[0]),
+                    "o": float(row[1] or 0.0),
+                    "h": float(row[2] or 0.0),
+                    "l": float(row[3] or 0.0),
+                    "c": float(row[4] or 0.0),
+                }
+            )
+    strict = [c for c in norm if int(c["unixTime"]) >= int(start_ts)]
+    res = _summarize_candle_series(
+        strict if strict else norm, start_ts, scan_mcap, supply_est
+    )
+    res["dex_now_mcap"] = dex_now_mcap
+    return res
+
+
+async def fetch_ohlcv_stats(
+    client: httpx.AsyncClient,
+    gate: AsyncRateGate,
+    api_key: str,
+    mint: str,
+    start_ts: float,
+    scan_price: float,
+    scan_mcap: float,
+    now_ts: float,
+) -> dict[str, Any]:
+    if not api_key:
+        return {}
+    supply_est = (
+        (scan_mcap / scan_price)
+        if (scan_price and scan_price > 0)
+        else 1_000_000_000.0
+    )
+    params = {
+        "address": mint,
+        "type": "1m",
+        "time_from": int(start_ts - 60),
+        "time_to": int(now_ts + 60),
+    }
+    headers = {
+        "X-API-KEY": api_key,
+        "x-chain": "solana",
+        "Accept": "application/json",
+    }
+    async with gate.acquire():
+        try:
+            resp = await client.get(
+                "https://public-api.birdeye.so/defi/ohlcv",
+                params=params,
+                headers=headers,
+            )
+            if resp.status_code != 200:
+                return {"err": f"http_{resp.status_code}"}
+            items = ((resp.json() or {}).get("data") or {}).get("items") or []
+        except Exception as exc:
+            return {"err": type(exc).__name__}
+
+    inc_candles = [c for c in items if int(c.get("unixTime", 0)) >= int(start_ts) - 59]
+    strict_post = [c for c in items if int(c.get("unixTime", 0)) >= int(start_ts)]
+    use_candles = strict_post if strict_post else inc_candles
+    return _summarize_candle_series(use_candles, start_ts, scan_mcap, supply_est)
 
 
 def compute_cu_summary(
@@ -426,9 +524,11 @@ async def run_audit(args: argparse.Namespace) -> dict[str, Any]:
 
     jup_gate = AsyncRateGate(max_concurrency=3, max_rps=5.0)
     be_gate = AsyncRateGate(max_concurrency=2, max_rps=3.5)
+    dex_gate = AsyncRateGate(max_concurrency=2, max_rps=1.5)
     be_key = cfg.birdeye_api_key.get_secret_value()
     ohlcv_budget = max(0, int(args.max_ohlcv))
     ohlcv_used = 0
+    dex_fallback_used = 0
     ohlcv_cache: dict[tuple[str, int], dict[str, Any]] = {}
 
     async with httpx.AsyncClient(timeout=15.0) as http_client:
@@ -442,7 +542,7 @@ async def run_audit(args: argparse.Namespace) -> dict[str, Any]:
         async def get_ohlcv_cached(
             mint: str, start_ts: float, scan_px: float, scan_mc: float, force: bool = False
         ) -> dict[str, Any]:
-            nonlocal ohlcv_used
+            nonlocal ohlcv_used, dex_fallback_used
             bucket_key = (mint, int(start_ts // 60))
             if bucket_key in ohlcv_cache:
                 return ohlcv_cache[bucket_key]
@@ -452,6 +552,28 @@ async def run_audit(args: argparse.Namespace) -> dict[str, Any]:
             res = await fetch_ohlcv_stats(
                 http_client, be_gate, be_key, mint, start_ts, scan_px, scan_mc, now_ts
             )
+            snap_cur = snaps.get(mint)
+            is_grad = bool(snap_cur.graduated_pool) if snap_cur else False
+            need_dex = bool(res.get("err")) or not res.get("candles") or is_grad
+            if need_dex and (force or is_grad or dex_fallback_used < 25):
+                dex_fallback_used += 1
+                fb = await fetch_dex_gecko_fallback(
+                    http_client, dex_gate, mint, start_ts, scan_px, scan_mc, now_ts
+                )
+                if fb:
+                    if not res.get("candles"):
+                        res = fb
+                    else:
+                        if float(fb.get("peak_mcap") or 0.0) > float(res.get("peak_mcap") or 0.0):
+                            res["peak_mcap"] = fb["peak_mcap"]
+                            res["peak_x"] = fb["peak_x"]
+                            res["peak_time"] = fb.get("peak_time", res.get("peak_time"))
+                            res["mins_to_peak"] = fb.get("mins_to_peak", res.get("mins_to_peak"))
+                        if float(fb.get("peak_close_mcap") or 0.0) > float(res.get("peak_close_mcap") or 0.0):
+                            res["peak_close_mcap"] = fb["peak_close_mcap"]
+                            res["peak_close_x"] = fb["peak_close_x"]
+                        if fb.get("dex_now_mcap"):
+                            res["dex_now_mcap"] = fb["dex_now_mcap"]
             ohlcv_cache[bucket_key] = res
             return res
 
@@ -471,6 +593,7 @@ async def run_audit(args: argparse.Namespace) -> dict[str, Any]:
             ohlcv = await get_ohlcv_cached(
                 mint, float(r["alerted_at"]), scan_px, scan_mc, force=True
             )
+            now_mc = max(now_mc, float(ohlcv.get("dex_now_mcap") or 0.0))
             peak_mc = max(scan_mc, now_mc, float(ohlcv.get("peak_mcap") or 0.0))
             peak_close_mc = max(scan_mc, now_mc, float(ohlcv.get("peak_close_mcap") or 0.0))
             live_results.append(

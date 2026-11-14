@@ -182,12 +182,13 @@ async def run_scanner(cfg: ScannerConfig, dry_run: bool = False, duration_sec: f
     )
 
     logger.info(
-        "Starting Solana Catalyst Revival Scanner | dry_run=%s | sniper=%s (mc<=$%.0f/$%.0f, score>=%.0f, hold=%.0fs) | min_age=%.0fm | watch_ttl=%.0fh/%.0fh | lattice=%s | db=%s | birdeye=%s | health_port=%s",
+        "Starting Solana Catalyst Revival Scanner | dry_run=%s | sniper=%s (mc<=$%.0f/$%.0f, score>=%.0f/%.0f, hold=%.0fs) | min_age=%.0fm | watch_ttl=%.0fh/%.0fh | lattice=%s | db=%s | birdeye=%s | health_port=%s",
         dry_run,
         cfg.sniper_mode,
         cfg.sniper_max_mcap_organic_usd,
         cfg.sniper_max_mcap_catalyst_usd,
         cfg.sniper_min_alert_score,
+        cfg.sniper_min_catalyst_alert_score,
         cfg.sniper_confirm_hold_seconds,
         cfg.min_token_age_minutes,
         cfg.watch_ttl_seconds / 3600.0,

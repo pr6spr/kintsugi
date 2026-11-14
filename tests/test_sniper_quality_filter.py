@@ -129,8 +129,8 @@ async def test_sniper_mode_filters_noise_logs_shadow_counterfactuals_and_confirm
                 created_at_ts=t0 - 2 * 86400.0,
                 launchpad="pump.fun",
                 holder_count=45,
-                vol_5m=950.0,
-                buy_vol_5m=800.0,
+                vol_5m=1150.0,
+                buy_vol_5m=1000.0,
                 sell_vol_5m=150.0,
                 num_organic_buyers_5m=6,
                 price_change_5m=38.0,
@@ -371,7 +371,7 @@ async def test_canonical_og_dominance_and_wash_bot_deployer_guards(
     assert watcher.active_count == 3
 
     # 2) Cross-OG Volume Dominance (>=65% required):
-    #    CanonicalOg_1 ($700 buy vol = 53.8%) vs CanonicalOg_2 ($600 buy vol = 46.2%) -> BOTH blocked!
+    #    CanonicalOg_1 ($1,100 buy vol = 52.4%) vs CanonicalOg_2 ($1,000 buy vol = 47.6%) -> BOTH blocked!
     split_1 = TokenSnapshot(
         mint="CanonicalOg_1",
         symbol="KITSUNE",
@@ -382,9 +382,9 @@ async def test_canonical_og_dominance_and_wash_bot_deployer_guards(
         created_at_ts=t0 - 14 * 86400.0,
         launchpad="pump.fun",
         holder_count=135,
-        vol_5m=780.0,
-        buy_vol_5m=700.0,
-        sell_vol_5m=80.0,
+        vol_5m=1250.0,
+        buy_vol_5m=1100.0,
+        sell_vol_5m=150.0,
         num_organic_buyers_5m=6,
         price_change_5m=42.0,
     )
@@ -398,9 +398,9 @@ async def test_canonical_og_dominance_and_wash_bot_deployer_guards(
         created_at_ts=t0 - 13 * 86400.0,
         launchpad="pump.fun",
         holder_count=120,
-        vol_5m=680.0,
-        buy_vol_5m=600.0,
-        sell_vol_5m=80.0,
+        vol_5m=1150.0,
+        buy_vol_5m=1000.0,
+        sell_vol_5m=150.0,
         num_organic_buyers_5m=6,
         price_change_5m=38.0,
     )
@@ -556,9 +556,9 @@ async def test_v4_fixes_longuro_self_disarm_fading_hold_nicki_inflow_and_organic
         created_at_ts=t0 - 3 * 86400.0,
         launchpad="pump.fun",
         holder_count=130,
-        vol_5m=780.0,
-        buy_vol_5m=700.0,
-        sell_vol_5m=80.0,
+        vol_5m=1050.0,
+        buy_vol_5m=960.0,
+        sell_vol_5m=90.0,
         num_organic_buyers_5m=6,
         price_change_5m=86.0,
         dev_balance_pct=0.0,
@@ -586,9 +586,9 @@ async def test_v4_fixes_longuro_self_disarm_fading_hold_nicki_inflow_and_organic
         created_at_ts=t0 - 5 * 86400.0,
         launchpad="pump.fun",
         holder_count=310,
-        vol_5m=760.0,
-        buy_vol_5m=680.0,
-        sell_vol_5m=80.0,
+        vol_5m=1100.0,
+        buy_vol_5m=980.0,
+        sell_vol_5m=120.0,
         num_organic_buyers_5m=7,
         price_change_5m=38.0,
     )
@@ -657,9 +657,9 @@ async def test_v4_fixes_longuro_self_disarm_fading_hold_nicki_inflow_and_organic
         created_at_ts=t0 - 5 * 86400.0,
         launchpad="pump.fun",
         holder_count=309,
-        vol_5m=780.0,
-        buy_vol_5m=680.0,
-        sell_vol_5m=100.0,
+        vol_5m=1120.0,
+        buy_vol_5m=980.0,
+        sell_vol_5m=140.0,
         num_organic_buyers_5m=7,
         price_change_5m=34.0,
     )
@@ -700,7 +700,7 @@ async def test_v4_fixes_longuro_self_disarm_fading_hold_nicki_inflow_and_organic
     ) as cur:
         log_rows = {r[0]: r for r in await cur.fetchall()}
 
-    assert log_rows["LonguroMint"][1] == "v5.2"
+    assert log_rows["LonguroMint"][1] == "v5.3"
     assert log_rows["LonguroMint"][2] == 1
     assert log_rows["LonguroMint"][4] > 0.0
     assert log_rows["NickiZeroSellMint"][2] == 1
@@ -1472,6 +1472,222 @@ async def test_v5_2_mev_stampede_exemptions_and_mid_mcap_momentum_guards(
     assert res_map["GiLate1hTop"] == (0, "late_1h_extension")
     assert res_map["ShitStampedeMint"] == (1, "")
     assert res_map["PredictoorMidWinner"] == (1, "")
+
+    await jup.close()
+    await be.close()
+    await rpc.close()
+    await store.close()
+
+
+@pytest.mark.asyncio
+async def test_v5_3_catalyst_floor_equalization_and_below_72_catalyst_suppression(
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "v5_3.sqlite"
+    cfg = ScannerConfig(db_path=db_file)
+    assert cfg.sniper_min_buy_vol_catalyst_usd == 900.0
+    assert cfg.sniper_min_net_inflow_catalyst_usd == 550.0
+    assert cfg.sniper_min_buyers_catalyst == 5
+    assert cfg.sniper_min_alert_score == 64.0
+    assert cfg.sniper_min_catalyst_alert_score == 72.0
+
+    store = StateStore(db_file)
+    await store.open()
+
+    gate = AsyncRateGate(4, 20.0)
+    jup = JupiterClient(SecretStr(""), gate)
+    be = BirdeyeClient(SecretStr(""), gate, BirdeyeCuGovernor(store))
+    rpc = SolanaRpcFallback(SecretStr(""), gate)
+    cat = CatalystDetector(cfg, store)
+
+    dispatched: list[tuple[str, float]] = []
+
+    async def on_alert(
+        wc: WatchedCandidate, _s: TokenSnapshot, bd: RevivalScoreBreakdown
+    ) -> bool:
+        dispatched.append((wc.mint, bd.total_score))
+        return True
+
+    watcher = RevivalWatcher(cfg, store, jup, be, rpc, cat, on_alert=on_alert)
+    t0 = 1_800_800_000.0
+
+    # 1) Catalyst with $720 buy (< $900 equalized floor) -> MUST suppress (insufficient_buy_vol)
+    cat_low_buy = TokenSnapshot(
+        mint="CatLowBuy720",
+        symbol="LOWCAT",
+        name="Low Buy Cat",
+        mcap=5400.0,
+        liquidity=4200.0,
+        usd_price=0.0000054,
+        created_at_ts=t0 - 5 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=180,
+        top_holders_pct=24.0,
+        vol_5m=800.0,
+        buy_vol_5m=720.0,
+        sell_vol_5m=80.0,
+        num_organic_buyers_5m=6,
+        price_change_5m=45.0,
+        price_change_1h=45.0,
+    )
+    await watcher.enroll_candidate(
+        cat_low_buy,
+        age_minutes=7200.0,
+        source_tag="catalyst:lowcat",
+        forced_keyword="lowcat",
+        forced_burst_count=4,
+        og_rank=1,
+        now_ts=t0,
+    )
+
+    # 2) Catalyst with 4 buyers (< 5 equalized floor) despite $1,050 buy -> MUST suppress (insufficient_buyers)
+    cat_4_buyers = TokenSnapshot(
+        mint="CatFourBuyers",
+        symbol="FOURCAT",
+        name="Four Buyers Cat",
+        mcap=5600.0,
+        liquidity=4300.0,
+        usd_price=0.0000056,
+        created_at_ts=t0 - 5 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=180,
+        top_holders_pct=24.0,
+        vol_5m=1200.0,
+        buy_vol_5m=1050.0,
+        sell_vol_5m=150.0,
+        num_organic_buyers_5m=4,
+        price_change_5m=45.0,
+        price_change_1h=45.0,
+    )
+    await watcher.enroll_candidate(
+        cat_4_buyers,
+        age_minutes=7200.0,
+        source_tag="catalyst:fourcat",
+        forced_keyword="fourcat",
+        forced_burst_count=4,
+        og_rank=1,
+        now_ts=t0 + 1.0,
+    )
+
+    # 3) <72 [CATALYST REVIVAL] setup ($930 buy, +$630 net, 5 buyers, +16% 5m, 18 holders -> score ~65 < 72)
+    #    MUST suppress as score_below_sniper_min!
+    cat_sub_72 = TokenSnapshot(
+        mint="CatSub72Score",
+        symbol="SUBCAT",
+        name="Sub 72 Cat",
+        mcap=9200.0,
+        liquidity=6200.0,
+        usd_price=0.0000092,
+        created_at_ts=t0 - 3 * 3600.0,
+        launchpad="pump.fun",
+        holder_count=18,
+        top_holders_pct=25.0,
+        vol_5m=1230.0,
+        buy_vol_5m=930.0,
+        sell_vol_5m=300.0,
+        num_organic_buyers_5m=5,
+        price_change_5m=16.0,
+        price_change_1h=16.0,
+    )
+    await watcher.enroll_candidate(
+        cat_sub_72,
+        age_minutes=180.0,
+        source_tag="catalyst:subcat",
+        forced_keyword="subcat",
+        forced_burst_count=4,
+        og_rank=1,
+        now_ts=t0 + 2.0,
+    )
+
+    # 4) [STRONG ORGANIC REVIVAL] (DOGCOIN 22.4x archetype: score 64.0..69.9, non-catalyst)
+    #    MUST STILL ARM & DISPATCH!
+    dogcoin_org_arm = TokenSnapshot(
+        mint="DogcoinStrongOrg",
+        symbol="DOGCOIN",
+        name="Dogcoin Strong Organic",
+        mcap=8500.0,
+        liquidity=5800.0,
+        usd_price=0.0000085,
+        created_at_ts=t0 - 30 * 3600.0,
+        launchpad="pump.fun",
+        holder_count=45,
+        top_holders_pct=24.0,
+        vol_5m=1180.0,
+        buy_vol_5m=980.0,
+        sell_vol_5m=200.0,
+        num_organic_buyers_5m=8,
+        price_change_5m=34.0,
+        price_change_1h=45.0,
+    )
+    await watcher.enroll_candidate(dogcoin_org_arm, age_minutes=1800.0, now_ts=t0 + 5.0)
+    assert watcher._ring["DogcoinStrongOrg"].armed_at_ts == t0 + 5.0
+
+    # 5) >=72 [HIGH CONVICTION CATALYST] ($1,350 buy, +$1,150 net, 7 buyers, +52% 5m, og_rank=1)
+    #    MUST ARM & DISPATCH!
+    high_conv_cat_arm = TokenSnapshot(
+        mint="HighConvCatWinner",
+        symbol="HCCAT",
+        name="High Conv Cat",
+        mcap=6400.0,
+        liquidity=4900.0,
+        usd_price=0.0000064,
+        created_at_ts=t0 - 6 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=210,
+        top_holders_pct=23.0,
+        vol_5m=1550.0,
+        buy_vol_5m=1350.0,
+        sell_vol_5m=200.0,
+        num_organic_buyers_5m=7,
+        price_change_5m=52.0,
+        price_change_1h=52.0,
+    )
+    await watcher.enroll_candidate(
+        high_conv_cat_arm,
+        age_minutes=8640.0,
+        source_tag="catalyst:hccat",
+        forced_keyword="hccat",
+        forced_burst_count=5,
+        og_rank=1,
+        now_ts=t0 + 6.0,
+    )
+    assert watcher._ring["HighConvCatWinner"].armed_at_ts == t0 + 6.0
+
+    from dataclasses import replace
+
+    dogcoin_org_confirm = replace(
+        dogcoin_org_arm, mcap=8900.0, usd_price=0.0000089, price_change_5m=35.0
+    )
+    high_conv_cat_confirm = replace(
+        high_conv_cat_arm, mcap=7100.0, usd_price=0.0000071, buy_vol_5m=1500.0, vol_5m=1700.0
+    )
+
+    async def fake_by_mints(_m: list[str]) -> dict[str, TokenSnapshot]:
+        return {
+            "DogcoinStrongOrg": dogcoin_org_confirm,
+            "HighConvCatWinner": high_conv_cat_confirm,
+        }
+
+    jup.get_by_mints = fake_by_mints  # type: ignore[method-assign]
+    fired = await watcher.poll_once(now_ts=t0 + 52.0)
+    assert fired == 2
+
+    disp_map = dict(dispatched)
+    assert set(disp_map.keys()) == {"DogcoinStrongOrg", "HighConvCatWinner"}
+    assert 64.0 <= disp_map["DogcoinStrongOrg"] < 70.0  # [STRONG ORGANIC REVIVAL] preserved!
+    assert disp_map["HighConvCatWinner"] >= 72.0  # [HIGH CONVICTION CATALYST] confirmed!
+
+    assert store._db is not None
+    async with store._db.execute(
+        "SELECT mint, score_version, dispatched, suppressed_reason FROM alert_call_log"
+    ) as cur:
+        log_map = {r[0]: (r[1], r[2], r[3]) for r in await cur.fetchall()}
+
+    assert log_map["CatLowBuy720"] == ("v5.3", 0, "insufficient_buy_vol")
+    assert log_map["CatFourBuyers"] == ("v5.3", 0, "insufficient_buyers")
+    assert log_map["CatSub72Score"] == ("v5.3", 0, "score_below_sniper_min")
+    assert log_map["DogcoinStrongOrg"] == ("v5.3", 1, "")
+    assert log_map["HighConvCatWinner"] == ("v5.3", 1, "")
 
     await jup.close()
     await be.close()
