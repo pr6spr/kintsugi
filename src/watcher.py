@@ -358,15 +358,11 @@ class RevivalWatcher:
         was ALREADY verified (`wc.silence_verified == True`), used when Jupiter's
         `numOrganicBuyers` lags at 0 on an ungraduated bonding curve.
         Never re-penalizes the token for trades that occurred while on our watchlist.
+        Note: SolanaRpcFallback only returns signature timestamps without wallet `owner`,
+        so if Birdeye swap tape is unavailable/capped we return `(0, False)` so caller
+        can fall back cleanly to Jupiter's `num_traders_5m` / `num_net_buyers_5m`.
         """
         swaps, ok = await self._birdeye.get_recent_swaps(snap.mint, limit=30)
-        if not ok:
-            swaps, ok = await self._rpc.get_recent_activity_swaps(
-                snap.mint,
-                graduated_pool=snap.graduated_pool,
-                first_pool_id=snap.first_pool_id,
-                limit=30,
-            )
         if not ok:
             return 0, False
 
@@ -488,9 +484,25 @@ class RevivalWatcher:
             await self._evaluate_ignition(wc, snap, now)
             return True
 
-        # Lazy 0-CU enrollment for proactive dormant OGs: Jupiter already proved the prior 55m was quiet,
-        # so defer Birdeye swap-tape verification until real human buyers actually bid the token!
+        # Lazy 0-CU enrollment:
+        # 1) Proactive dormant OGs defer Birdeye swap-tape verification until human buyers bid.
+        # 2) Sub-Stage-1 scout pokes (`buy_vol_5m < $250/$300`) where Jupiter's rolling buckets
+        #    ALREADY prove $0 prior volume (`prior_55m <= $5` and `prior_23h <= $5` for >=24h)
+        #    latch `silence_verified = True` at 0 Birdeye `txs` CUs immediately!
         last_tape_ts = 0.0
+        req_stage1_buy = (
+            self._cfg.min_buy_volume_with_catalyst_usd
+            if matched
+            else self._cfg.min_buy_volume_5m_usd
+        )
+        prior_55m_enr = max(0.0, snap.vol_1h - snap.vol_5m)
+        prior_23h_enr = max(0.0, snap.vol_24h - snap.vol_1h)
+        jup_zero_prior = prior_55m_enr <= self._cfg.min_meaningful_swap_usd and (
+            age_minutes < 1440.0 or prior_23h_enr <= self._cfg.min_meaningful_swap_usd
+        )
+        inferred_sil = 55.0 if age_minutes < 1440.0 else min(age_minutes, 1380.0)
+        req_sil_enr = _required_silence_minutes(age_minutes, self._cfg, matched, False)
+
         if is_proactive_dormant:
             if snap.vol_24h == 0.0:
                 silence_min = min(age_minutes, 1440.0)
@@ -502,6 +514,10 @@ class RevivalWatcher:
                 silence_min = min(age_minutes, 30.0)
             tape_buyers = 0
             silence_verified = False
+        elif snap.buy_vol_5m < req_stage1_buy and jup_zero_prior and inferred_sil >= req_sil_enr:
+            silence_min = inferred_sil
+            tape_buyers = 0
+            silence_verified = True
         else:
             audit = await self.verify_silence_for_snapshot(
                 snap, age_minutes, now, catalyst_echo=matched
@@ -512,7 +528,8 @@ class RevivalWatcher:
             silence_min = audit.silence_minutes
             tape_buyers = audit.wakeup_unique_buyers
             silence_verified = True
-            last_tape_ts = now
+            if not audit.used_rpc_fallback and audit.reason != "inferred_jupiter_zero_prior_vol":
+                last_tape_ts = now
 
         # Enforce total 48h ring capacity by evicting oldest idle $0-vol Warm candidate first
         if len(self._ring) >= self._cfg.watch_max_candidates:
@@ -766,7 +783,13 @@ class RevivalWatcher:
                 return False
             wc.armed_peak_mcap = max(peak_base, snap.mcap)
 
-        if snap.mcap > self._cfg.alert_max_market_cap_usd or snap.mcap < self._cfg.min_market_cap_usd:
+        is_armed_window = wc.armed_at_ts > 0.0 and (now_ts - wc.armed_at_ts) <= 180.0
+        stage1_max_mc = (
+            max(self._cfg.alert_max_market_cap_usd, self._cfg.sniper_armed_max_mcap_usd)
+            if (self._cfg.sniper_mode and is_armed_window)
+            else self._cfg.alert_max_market_cap_usd
+        )
+        if snap.mcap > stage1_max_mc or snap.mcap < self._cfg.min_market_cap_usd:
             return False
 
         req_buy_vol = (
@@ -808,6 +831,16 @@ class RevivalWatcher:
             if wc.catalyst_echo
             else self._cfg.min_organic_buyers
         )
+        target_buyers = (
+            (
+                self._cfg.sniper_min_buyers_catalyst
+                if wc.catalyst_echo
+                else self._cfg.sniper_min_buyers_organic
+            )
+            if self._cfg.sniper_mode
+            else req_buyers
+        )
+        wallet_tape_unavailable = not self._birdeye.enabled
 
         # Case A: Candidate was lazily enrolled at 0 CUs (`silence_verified == False`)
         # -> verify flatline silence on its first real wakeup, then latch `silence_verified = True`.
@@ -822,6 +855,8 @@ class RevivalWatcher:
                 wc.last_tape_check_ts = now_ts
                 if not audit.passed:
                     return False
+                if audit.used_rpc_fallback or audit.reason == "inferred_jupiter_zero_prior_vol":
+                    wallet_tape_unavailable = True
                 wc.silence_verified = True
                 wc.silence_minutes = audit.silence_minutes
                 wc.tape_unique_buyers = max(wc.tape_unique_buyers, audit.wakeup_unique_buyers)
@@ -830,24 +865,50 @@ class RevivalWatcher:
                 wc.silence_verified = True
 
         # Case B: Silence was ALREADY verified (`silence_verified == True`), but Jupiter's
-        # `numOrganicBuyers` lags at 0 on an ungraduated curve while traders/buys >= req_buyers
+        # `numOrganicBuyers` lags at 0 on an ungraduated curve while traders/buys >= target_buyers
         # -> count recent unique buyers on the swap tape WITHOUT re-checking silence against watchlist trades!
         elif (
-            max(snap.num_organic_buyers_5m, wc.tape_unique_buyers) < req_buyers
-            and (snap.num_traders_5m >= req_buyers or snap.num_buys_5m >= req_buyers)
-            and (self._birdeye.enabled or self._rpc.enabled)
-            and (now_ts - wc.last_tape_check_ts) >= 12.0
+            max(snap.num_organic_buyers_5m, wc.tape_unique_buyers) < target_buyers
+            and (snap.num_traders_5m >= target_buyers or snap.num_buys_5m >= target_buyers)
         ):
-            recent_buyers, ok = await self.count_recent_unique_buyers(
-                snap, now_ts, window_seconds=300.0
+            # CU guard: if already shadow-logged, do not repeatedly burn 10-CU swap polls on sub-Sniper volume
+            already_shadow = (
+                self._cfg.sniper_mode
+                and now_ts < self._shadow_logged_until.get(wc.mint, 0.0)
             )
-            wc.last_tape_check_ts = now_ts
-            if ok:
-                wc.tape_unique_buyers = max(wc.tape_unique_buyers, recent_buyers)
+            req_sniper_buy = (
+                self._cfg.sniper_min_buy_vol_catalyst_usd
+                if wc.catalyst_echo
+                else self._cfg.sniper_min_buy_vol_organic_usd
+            )
+            stair_ok = (
+                not wc.catalyst_echo
+                and snap.buy_skew_5m >= self._cfg.sniper_zero_sell_min_skew
+                and net_buy_5m >= self._cfg.sniper_zero_sell_min_net_inflow_organic_usd
+            )
+            should_poll_tape = not already_shadow or snap.buy_vol_5m >= req_sniper_buy or stair_ok
+
+            if not await self._birdeye.can_fetch_txs():
+                wallet_tape_unavailable = True
+            elif should_poll_tape and (now_ts - wc.last_tape_check_ts) >= 12.0:
+                recent_buyers, ok = await self.count_recent_unique_buyers(
+                    snap, now_ts, window_seconds=300.0
+                )
+                wc.last_tape_check_ts = now_ts
+                if ok:
+                    wc.tape_unique_buyers = max(wc.tape_unique_buyers, recent_buyers)
+                else:
+                    wallet_tape_unavailable = True
 
         effective_buyers = max(snap.num_organic_buyers_5m, wc.tape_unique_buyers)
-        if effective_buyers < req_buyers and not self._birdeye.enabled and not self._rpc.enabled:
+        if effective_buyers < target_buyers and wallet_tape_unavailable:
             if snap.num_traders_5m >= req_buyers and snap.num_net_buyers_5m >= req_buyers:
+                effective_buyers = min(snap.num_traders_5m, snap.num_net_buyers_5m)
+            elif (
+                snap.num_traders_5m >= req_buyers
+                and snap.buy_skew_5m >= 0.80
+                and snap.num_buys_5m >= req_buyers
+            ):
                 effective_buyers = snap.num_traders_5m
 
         if effective_buyers < req_buyers:
@@ -868,7 +929,6 @@ class RevivalWatcher:
         if breakdown.total_score < self._cfg.min_alert_score:
             return False
 
-        is_armed_window = wc.armed_at_ts > 0.0 and (now_ts - wc.armed_at_ts) <= 180.0
         suppressed_reason: str | None = None
         if self._cfg.sniper_mode:
             suppressed_reason = self._evaluate_sniper_gates(
@@ -1004,7 +1064,7 @@ class RevivalWatcher:
             breakdown=breakdown,
             effective_buyers_5m=effective_buyers,
             now_ts=now_ts,
-            score_version="v5" if self._cfg.sniper_mode else "v2",
+            score_version="v5.1" if self._cfg.sniper_mode else "v2",
             dispatched=True,
             suppressed_reason="",
         )
@@ -1094,7 +1154,7 @@ class RevivalWatcher:
             if wc.catalyst_echo
             else self._cfg.sniper_min_holders_organic
         )
-        if snap.holder_count < req_holders:
+        if req_holders > 0 and snap.holder_count < req_holders:
             return "low_holder_breadth"
 
         # Bundled Insider Supply Guard (e.g. Bluehaven 39.6% / ODDME 41.2% 20-wallet rug rings):
@@ -1114,10 +1174,12 @@ class RevivalWatcher:
         if not is_armed_window and snap.price_change_1h < self._cfg.sniper_min_price_change_1h_pct:
             return "overhead_1h_supply"
 
-        # Serial Bot-Deployer Factory Guard (Jupiter audit.devMints / devMigrations):
-        # Blocks >50 serial factory mints (e.g. KOKO 8028, COCO 7692, Nutella 1909, NICEJAR 3611)
-        # unless deployed via a legit high-graduation relayer OR adopted by >=120 real holders (>=6h, <=0.5% dev).
-        if snap.dev_mints > self._cfg.sniper_max_solo_dev_mints:
+        # Optional Serial Bot-Deployer Factory Guard (disabled by default: sniper_max_solo_dev_mints=0,
+        # since old OGs and gasless launchpad relayers routinely carry high historical devMints):
+        if (
+            self._cfg.sniper_max_solo_dev_mints > 0
+            and snap.dev_mints > self._cfg.sniper_max_solo_dev_mints
+        ):
             is_abandoned_community = (
                 snap.dev_balance_pct <= self._cfg.sniper_bot_farm_max_dev_pct
                 and wc.age_minutes >= self._cfg.sniper_bot_farm_min_abandoned_age_min
@@ -1211,7 +1273,7 @@ class RevivalWatcher:
             breakdown=breakdown,
             effective_buyers_5m=effective_buyers,
             now_ts=now_ts,
-            score_version="v5",
+            score_version="v5.1",
             dispatched=False,
             suppressed_reason=reason,
         )

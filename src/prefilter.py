@@ -31,6 +31,11 @@ def evaluate_prefilter(
     """
     now = now_ts if now_ts is not None else time.time()
 
+    sym_clean = (snap.symbol or "").strip()
+    name_clean = (snap.name or "").strip()
+    if not sym_clean or (sym_clean.upper() == "UNKNOWN" and not name_clean):
+        return PrefilterVerdict(False, "missing_metadata")
+
     age_min = snap.age_minutes(now)
     if age_min is None:
         return PrefilterVerdict(False, "missing_created_at")
@@ -83,9 +88,11 @@ def evaluate_prefilter(
             age_minutes=age_min,
         )
 
-    # Active wakeup path: must show positive orderflow, never a bleeding rug
+    # Active wakeup path: must show meaningful wakeup orderflow (>= $25 5m vol), never dust or bleeding rugs
     if snap.vol_5m <= 0.0:
         return PrefilterVerdict(False, "zero_5m_volume", age_minutes=age_min)
+    if snap.vol_5m < 25.0:
+        return PrefilterVerdict(False, "dust_5m_volume", age_minutes=age_min)
 
     net_buy_5m = snap.buy_vol_5m - snap.sell_vol_5m
     min_prefilter_skew = (

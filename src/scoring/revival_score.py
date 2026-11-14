@@ -69,7 +69,7 @@ def compute_revival_score(
     elif mcap_usd <= 8000.0:
         mcap_pts = 6.0 * (1.0 - (mcap_usd - 5000.0) / 3000.0)
     else:
-        mcap_pts = -10.0 * min(1.0, (mcap_usd - 8000.0) / 5500.0)
+        mcap_pts = -8.0 * min(1.0, (mcap_usd - 8000.0) / 5500.0)
 
     if catalyst_echo:
         if og_rank is not None and og_rank <= 3:
@@ -84,7 +84,9 @@ def compute_revival_score(
     else:
         catalyst_pts = 0.0
         community_pts = (
-            8.0 * min(1.0, (holder_count - 40) / 180.0) if holder_count > 40 else 0.0
+            1.0 + 7.0 * min(1.0, (holder_count - 10) / 180.0)
+            if holder_count >= 10
+            else 0.0
         )
 
     raw_total = (

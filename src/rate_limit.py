@@ -57,9 +57,9 @@ class BirdeyeCuGovernor:
         self,
         store: StateStore,
         daily_total_cap: int = 80000,
-        screener_cap: int = 50000,
-        turbo_cap: int = 15000,
-        txs_cap: int = 15000,
+        screener_cap: int = 40000,
+        turbo_cap: int = 12000,
+        txs_cap: int = 28000,
     ) -> None:
         self._store = store
         self._daily_total_cap = daily_total_cap

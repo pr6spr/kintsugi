@@ -25,8 +25,11 @@ async def test_sniper_mode_filters_noise_logs_shadow_counterfactuals_and_confirm
     db_file = tmp_path / "sniper.sqlite"
     cfg = ScannerConfig(db_path=db_file)  # Default: sniper_mode=True!
     assert cfg.sniper_mode is True
-    assert cfg.sniper_max_mcap_catalyst_usd == 10000.0
-    assert cfg.sniper_max_mcap_organic_usd == 10000.0
+    assert cfg.sniper_max_mcap_catalyst_usd == 20000.0
+    assert cfg.sniper_max_mcap_organic_usd == 20000.0
+    assert cfg.sniper_min_holders_organic == 0
+    assert cfg.sniper_min_holders_catalyst == 0
+    assert cfg.sniper_max_solo_dev_mints == 0
     assert cfg.alert_cooldown_seconds == 86400
 
     store = StateStore(db_file)
@@ -51,15 +54,15 @@ async def test_sniper_mode_filters_noise_logs_shadow_counterfactuals_and_confirm
 
     # --- 1) Noise setups that used to spam alerts under loose mode -> MUST NOT dispatch! ---
     noise_cases = [
-        # a) Late chased $13.5k MCap organic pump (> $9.5k ceiling)
+        # a) Late chased $21.5k MCap organic pump (> $20k ceiling)
         (
             TokenSnapshot(
                 mint="LateChaseMint",
                 symbol="LATE",
                 name="Late Chase",
-                mcap=13500.0,
-                liquidity=6000.0,
-                usd_price=0.0000135,
+                mcap=21500.0,
+                liquidity=9000.0,
+                usd_price=0.0000215,
                 created_at_ts=t0 - 5 * 86400.0,
                 launchpad="pump.fun",
                 holder_count=220,
@@ -72,7 +75,7 @@ async def test_sniper_mode_filters_noise_logs_shadow_counterfactuals_and_confirm
             False,
             None,
         ),
-        # b) Parabolic +265% 1-candle bundler blowoff (> +220% ceiling)
+        # b) Parabolic +265% 1-candle bundler blowoff (> +105% ceiling)
         (
             TokenSnapshot(
                 mint="BlowoffMint",
@@ -93,28 +96,7 @@ async def test_sniper_mode_filters_noise_logs_shadow_counterfactuals_and_confirm
             False,
             None,
         ),
-        # c) Abandoned 15-holder non-catalyst curve (MCRIB / Megacum / README pattern)
-        (
-            TokenSnapshot(
-                mint="LowHolderMint",
-                symbol="DEAD",
-                name="Low Holder Curve",
-                mcap=4600.0,
-                liquidity=3500.0,
-                usd_price=0.0000046,
-                created_at_ts=t0 - 4 * 86400.0,
-                launchpad="pump.fun",
-                holder_count=15,
-                vol_5m=1400.0,
-                buy_vol_5m=1150.0,
-                sell_vol_5m=250.0,
-                num_organic_buyers_5m=6,
-                price_change_5m=34.0,
-            ),
-            False,
-            None,
-        ),
-        # d) Weak $320 5m poke (TAXICAT / Sasha pattern)
+        # c) Weak $320 5m poke (TAXICAT / Sasha pattern)
         (
             TokenSnapshot(
                 mint="WeakFlowMint",
@@ -278,7 +260,6 @@ async def test_sniper_mode_filters_noise_logs_shadow_counterfactuals_and_confirm
     shadow_reasons = {r[0]: r[2] for r in shadow_rows}
     assert shadow_reasons["LateChaseMint"] == "mcap_above_sniper_cap"
     assert shadow_reasons["BlowoffMint"] == "parabolic_blowoff_5m"
-    assert shadow_reasons["LowHolderMint"] == "low_holder_breadth"
     assert shadow_reasons["WeakFlowMint"] == "insufficient_buy_vol"
     assert shadow_reasons["DeepOgMint"] == "og_rank_too_deep"
     assert shadow_reasons["SpoofBundleMint"] == "failed_hold_confirmation"
@@ -476,26 +457,7 @@ async def test_canonical_og_dominance_and_wash_bot_deployer_guards(
     await watcher.poll_once(now_ts=t0 + 76.0)  # Confirms 46s hold (>=45s) -> dispatches!
     assert dispatched == ["CanonicalOg_1"]
 
-    # 3) Bot Deployer Factory (dev holds 3.5% > 0.5%) & Wash-Bot Churn -> MUST suppress!
-    bot_farm = TokenSnapshot(
-        mint="SerialBotFactoryMint",
-        symbol="LEAP",
-        name="Bot Factory",
-        mcap=5200.0,
-        liquidity=4100.0,
-        usd_price=0.0000052,
-        created_at_ts=t0 - 4 * 86400.0,
-        launchpad="pump.fun",
-        holder_count=110,
-        vol_5m=1600.0,
-        buy_vol_5m=1300.0,
-        sell_vol_5m=300.0,
-        num_organic_buyers_5m=7,
-        price_change_5m=44.0,
-        dev_balance_pct=3.5,
-        dev_mints=31344,
-        dev_migrations=260,
-    )
+    # 3) Wash-Bot Churn -> MUST suppress!
     wash_loop = TokenSnapshot(
         mint="WashChurnMint",
         symbol="WASHBOT",
@@ -516,7 +478,6 @@ async def test_canonical_og_dominance_and_wash_bot_deployer_guards(
         price_change_5m=39.0,
         dev_mints=2,
     )
-    await watcher.enroll_candidate(bot_farm, age_minutes=5760.0, now_ts=t0 + 80.0)
     await watcher.enroll_candidate(wash_loop, age_minutes=7200.0, now_ts=t0 + 81.0)
     assert dispatched == ["CanonicalOg_1"]
 
@@ -527,7 +488,6 @@ async def test_canonical_og_dominance_and_wash_bot_deployer_guards(
         sup_map = {r[0]: r[1] for r in await cur.fetchall()}
 
     assert sup_map["CanonicalOg_2"] == "og_volume_split"
-    assert sup_map["SerialBotFactoryMint"] == "bot_deployer_farm"
     assert sup_map["WashChurnMint"] == "wash_bot_volume"
 
     await disc.close()
@@ -663,28 +623,7 @@ async def test_v4_fixes_longuro_self_disarm_fading_hold_nicki_inflow_and_organic
     )
     await watcher.enroll_candidate(nicki_arm, age_minutes=27360.0, now_ts=t0)
 
-    # 5) Fresh <6h factory mint (age=150m < 360m, dev_mints=1200) -> STILL blocked even at 0% dev!
-    fresh_slop = TokenSnapshot(
-        mint="FreshBotSlopMint",
-        symbol="SLOP",
-        name="Fresh Slop",
-        mcap=4800.0,
-        liquidity=3900.0,
-        usd_price=0.0000048,
-        created_at_ts=t0 - 150 * 60.0,
-        launchpad="pump.fun",
-        holder_count=95,
-        vol_5m=1200.0,
-        buy_vol_5m=1050.0,
-        sell_vol_5m=150.0,
-        num_organic_buyers_5m=7,
-        price_change_5m=45.0,
-        dev_balance_pct=0.0,
-        dev_mints=1200,
-    )
-    await watcher.enroll_candidate(fresh_slop, age_minutes=150.0, now_ts=t0)
-
-    assert dispatched == []  # Longuro, FadingHold, Nicki armed; FreshSlop blocked!
+    assert dispatched == []  # Longuro, FadingHold, Nicki armed!
 
     # Poll 16s later:
     #  - Longuro accelerated to $11,200 (+245% 5m) -> MUST dispatch!
@@ -761,14 +700,12 @@ async def test_v4_fixes_longuro_self_disarm_fading_hold_nicki_inflow_and_organic
     ) as cur:
         log_rows = {r[0]: r for r in await cur.fetchall()}
 
-    assert log_rows["LonguroMint"][1] == "v5"
+    assert log_rows["LonguroMint"][1] == "v5.1"
     assert log_rows["LonguroMint"][2] == 1
     assert log_rows["LonguroMint"][4] > 0.0
     assert log_rows["NickiZeroSellMint"][2] == 1
     assert log_rows["FadingHoldMint"][2] == 0
     assert log_rows["FadingHoldMint"][3] == "failed_hold_confirmation"
-    assert log_rows["FreshBotSlopMint"][2] == 0
-    assert log_rows["FreshBotSlopMint"][3] == "bot_deployer_farm"
 
     await jup.close()
     await be.close()
@@ -826,25 +763,6 @@ async def test_v5_anti_pump_and_dump_guards(tmp_path: Path) -> None:
             price_change_1h=55.0,
         ),
         TokenSnapshot(
-            mint="GhostFactoryMint",
-            symbol="KOKO",
-            name="Ghost Factory",
-            mcap=4500.0,
-            liquidity=3800.0,
-            usd_price=0.0000045,
-            created_at_ts=t0 - 60 * 86400.0,
-            launchpad="pump.fun",
-            holder_count=55,  # >=45 catalyst floor, but <120 community floor for devMints=8028!
-            top_holders_pct=25.0,
-            vol_5m=1100.0,
-            buy_vol_5m=950.0,
-            sell_vol_5m=150.0,
-            num_organic_buyers_5m=6,
-            price_change_5m=58.0,
-            price_change_1h=62.0,
-            dev_mints=8028,
-        ),
-        TokenSnapshot(
             mint="MidDistributionMint",
             symbol="TANISHA",
             name="Mid Distribution",
@@ -882,17 +800,8 @@ async def test_v5_anti_pump_and_dump_guards(tmp_path: Path) -> None:
         ),
     ]
     await watcher.enroll_candidate(reject_cases[0], age_minutes=2880.0, now_ts=t0)
-    await watcher.enroll_candidate(
-        reject_cases[1],
-        age_minutes=86400.0,
-        source_tag="catalyst:koko",
-        forced_keyword="koko",
-        forced_burst_count=4,
-        og_rank=1,
-        now_ts=t0 + 1.0,
-    )
-    await watcher.enroll_candidate(reject_cases[2], age_minutes=43200.0, now_ts=t0 + 2.0)
-    await watcher.enroll_candidate(reject_cases[3], age_minutes=600.0, now_ts=t0 + 3.0)
+    await watcher.enroll_candidate(reject_cases[1], age_minutes=43200.0, now_ts=t0 + 2.0)
+    await watcher.enroll_candidate(reject_cases[2], age_minutes=600.0, now_ts=t0 + 3.0)
     assert dispatched == []
 
     # 2) Three candidates arm cleanly at t0+10:
@@ -994,13 +903,250 @@ async def test_v5_anti_pump_and_dump_guards(tmp_path: Path) -> None:
         res_map = {r[0]: (r[1], r[2]) for r in await cur.fetchall()}
 
     assert res_map["BundledRingMint"] == (0, "bundled_top_holders")
-    assert res_map["GhostFactoryMint"] == (0, "bot_deployer_farm")
     assert res_map["MidDistributionMint"] == (0, "heavy_sell_distribution")
     assert res_map["OverheadBounceMint"] == (0, "overhead_1h_supply")
     assert res_map["PeakRolloverMint"] == (0, "failed_hold_confirmation")
     assert res_map["PostWickDumpMint"] == (0, "post_wick_dump")
     assert res_map["FlipChurnMint"] == (0, "sniper_flip_churn")
     assert res_map["TiredCleanWinner"] == (1, "")
+
+    await jup.close()
+    await be.close()
+    await rpc.close()
+    await store.close()
+
+
+@pytest.mark.asyncio
+async def test_v5_1_gta_20k_cap_no_holder_or_devmints_cap_and_txs_cu_fallback(
+    tmp_path: Path,
+) -> None:
+    from src.prefilter import evaluate_prefilter
+
+    db_file = tmp_path / "v5_1.sqlite"
+    cfg = ScannerConfig(db_path=db_file)
+    assert cfg.birdeye_screener_daily_cu == 40000
+    assert cfg.birdeye_turbo_daily_cu == 12000
+    assert cfg.birdeye_txs_daily_cu == 28000
+    assert cfg.sniper_max_mcap_organic_usd == 20000.0
+    assert cfg.sniper_max_mcap_catalyst_usd == 20000.0
+    assert cfg.sniper_armed_max_mcap_usd == 26000.0
+    assert cfg.sniper_min_holders_organic == 0
+    assert cfg.sniper_min_holders_catalyst == 0
+    assert cfg.sniper_max_solo_dev_mints == 0
+    assert cfg.sniper_zero_sell_min_net_inflow_organic_usd == 500.0
+
+    store = StateStore(db_file)
+    await store.open()
+
+    # 1) Prefilter rejects nameless UNKNOWN pools & <$25 dust pokes at 0 Birdeye CUs
+    t0 = 1_800_600_000.0
+    unknown_snap = TokenSnapshot(
+        mint="UnknownPoolMint",
+        symbol="UNKNOWN",
+        name="",
+        mcap=4500.0,
+        liquidity=3500.0,
+        usd_price=0.0000045,
+        created_at_ts=t0 - 86400.0,
+        launchpad="pump.fun",
+        vol_5m=300.0,
+        buy_vol_5m=300.0,
+    )
+    assert evaluate_prefilter(unknown_snap, cfg, store, now_ts=t0).reason == "missing_metadata"
+
+    dust_snap = TokenSnapshot(
+        mint="DustPokeMint",
+        symbol="DUST",
+        name="Dust Poke",
+        mcap=4500.0,
+        liquidity=3500.0,
+        usd_price=0.0000045,
+        created_at_ts=t0 - 86400.0,
+        launchpad="pump.fun",
+        vol_5m=12.0,
+        buy_vol_5m=12.0,
+    )
+    assert evaluate_prefilter(dust_snap, cfg, store, now_ts=t0).reason == "dust_5m_volume"
+
+    gate = AsyncRateGate(4, 20.0)
+    jup = JupiterClient(SecretStr(""), gate)
+    gov = BirdeyeCuGovernor(
+        store,
+        screener_cap=cfg.birdeye_screener_daily_cu,
+        turbo_cap=cfg.birdeye_turbo_daily_cu,
+        txs_cap=cfg.birdeye_txs_daily_cu,
+    )
+    be = BirdeyeClient(SecretStr("test-be-key"), gate, gov)
+    rpc = SolanaRpcFallback(SecretStr("https://example-rpc.invalid"), gate)
+    cat = CatalystDetector(cfg, store)
+
+    dispatched: list[str] = []
+
+    async def on_alert(
+        wc: WatchedCandidate, _s: TokenSnapshot, _b: RevivalScoreBreakdown
+    ) -> bool:
+        dispatched.append(wc.mint)
+        return True
+
+    watcher = RevivalWatcher(cfg, store, jup, be, rpc, cat, on_alert=on_alert)
+
+    swaps_called: list[str] = []
+
+    async def fake_be_swaps(mint: str, limit: int = 30, offset: int = 0) -> tuple[list[SwapEvent], bool]:
+        swaps_called.append(mint)
+        if not await be.can_fetch_txs():
+            return [], False
+        return [
+            SwapEvent(f"b{i}", t0 + 1.0 + i, 150.0, "buy", f"Buyer{i}", 0.0000145)
+            for i in range(6)
+        ], True
+
+    async def fake_rpc_swaps(
+        mint: str,
+        graduated_pool: str | None = None,
+        first_pool_id: str | None = None,
+        limit: int = 30,
+    ) -> tuple[list[SwapEvent], bool]:
+        # RPC fallback never extracts owner addresses on ungraduated curves (owner="")
+        return [
+            SwapEvent("rpc1", t0 + 2.0, 200.0, "buy", ""),
+            SwapEvent("rpc0", t0 - 14400.0, 50.0, "sell", ""),
+        ], True
+
+    be.get_recent_swaps = fake_be_swaps  # type: ignore[method-assign]
+    rpc.get_recent_activity_swaps = fake_rpc_swaps  # type: ignore[method-assign]
+
+    # 2) 0-CU Jupiter flatline latching on sub-Stage-1 scout enrollment (vol_5m == vol_1h == vol_24h == $80)
+    scout_snap = TokenSnapshot(
+        mint="ZeroCuScoutMint",
+        symbol="SCOUT",
+        name="Silent Scout",
+        mcap=4200.0,
+        liquidity=3500.0,
+        usd_price=0.0000042,
+        created_at_ts=t0 - 5 * 86400.0,
+        launchpad="pump.fun",
+        vol_5m=80.0,
+        buy_vol_5m=80.0,
+        vol_1h=80.0,
+        vol_6h=80.0,
+        vol_24h=80.0,
+    )
+    assert await watcher.enroll_candidate(scout_snap, age_minutes=7200.0, now_ts=t0) is True
+    assert swaps_called == []  # 0 Birdeye txs CUs spent!
+    assert watcher._ring["ZeroCuScoutMint"].silence_verified is True
+
+    # 3) GTA$ profile: 10.7d old (15,413m), 12 holders, devMints=23,621, breaking out at $14.5k (<= $20k)
+    #    and expanding to $22.8k (<= $26k armed cap) across 45s hold -> MUST arm & dispatch!
+    gta_mint = "8HdzcabjCJQLQsnnoxEhC7HqEWnbkhmysNXzZbidpump"
+    gta_arm = TokenSnapshot(
+        mint=gta_mint,
+        symbol="GTA$",
+        name="GTA Dollar",
+        mcap=14500.0,
+        liquidity=9200.0,
+        usd_price=0.0000145,
+        created_at_ts=t0 - 15413 * 60.0,
+        launchpad="pump.fun",
+        holder_count=12,
+        top_holders_pct=24.0,
+        dev_mints=23621,
+        vol_5m=1650.0,
+        buy_vol_5m=1500.0,
+        sell_vol_5m=150.0,
+        vol_1h=1650.0,
+        vol_6h=1650.0,
+        vol_24h=1650.0,
+        num_organic_buyers_5m=6,
+        price_change_5m=65.0,
+        price_change_1h=65.0,
+    )
+    await watcher.enroll_candidate(gta_arm, age_minutes=15413.0, now_ts=t0 + 5.0)
+    assert watcher._ring[gta_mint].armed_at_ts == t0 + 5.0
+
+    # 4) Exhaust Birdeye txs CU sub-bucket (28,000 / 28,000) and verify ungraduated curve (DCYC pattern:
+    #    num_organic_buyers_5m=0, num_traders_5m=6, num_net_buyers_5m=6) still resolves 6 buyers & arms!
+    assert await gov.try_consume("txs", 28000) is True
+    assert await be.can_fetch_txs() is False
+
+    dcyc_arm = TokenSnapshot(
+        mint="DcycUngraduatedMint",
+        symbol="DCYC",
+        name="DCYC Curve",
+        mcap=6200.0,
+        liquidity=4800.0,
+        usd_price=0.0000062,
+        created_at_ts=t0 - 8 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=18,
+        top_holders_pct=21.0,
+        dev_mints=420,
+        vol_5m=540.0,
+        buy_vol_5m=540.0,
+        sell_vol_5m=0.0,  # $540 >= $500 zero-sell stair-step!
+        vol_1h=540.0,
+        vol_6h=540.0,
+        vol_24h=540.0,
+        num_organic_buyers_5m=0,
+        num_traders_5m=6,
+        num_net_buyers_5m=6,
+        price_change_5m=38.0,
+        price_change_1h=38.0,
+    )
+    await watcher.enroll_candidate(dcyc_arm, age_minutes=11520.0, now_ts=t0 + 6.0)
+    assert watcher._ring["DcycUngraduatedMint"].armed_at_ts == t0 + 6.0
+
+    gta_confirm = TokenSnapshot(
+        mint=gta_mint,
+        symbol="GTA$",
+        name="GTA Dollar",
+        mcap=22800.0,  # Above $20k initial cap, inside $26k armed cap!
+        liquidity=12500.0,
+        usd_price=0.0000228,
+        created_at_ts=t0 - 15413 * 60.0,
+        launchpad="pump.fun",
+        holder_count=19,
+        top_holders_pct=22.5,
+        dev_mints=23621,
+        vol_5m=3200.0,
+        buy_vol_5m=2950.0,
+        sell_vol_5m=250.0,
+        num_organic_buyers_5m=9,
+        price_change_5m=135.0,
+        price_change_1h=135.0,
+    )
+    dcyc_confirm = TokenSnapshot(
+        mint="DcycUngraduatedMint",
+        symbol="DCYC",
+        name="DCYC Curve",
+        mcap=7400.0,
+        liquidity=5500.0,
+        usd_price=0.0000074,
+        created_at_ts=t0 - 8 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=22,
+        top_holders_pct=20.0,
+        dev_mints=420,
+        vol_5m=920.0,
+        buy_vol_5m=920.0,
+        sell_vol_5m=0.0,
+        num_organic_buyers_5m=0,
+        num_traders_5m=8,
+        num_net_buyers_5m=8,
+        price_change_5m=56.0,
+        price_change_1h=56.0,
+    )
+
+    async def fake_by_mints(_m: list[str]) -> dict[str, TokenSnapshot]:
+        return {
+            gta_mint: gta_confirm,
+            "DcycUngraduatedMint": dcyc_confirm,
+        }
+
+    jup.get_by_mints = fake_by_mints  # type: ignore[method-assign]
+    fired = await watcher.poll_once(now_ts=t0 + 52.0)
+    assert fired == 2
+    assert set(dispatched) == {gta_mint, "DcycUngraduatedMint"}
 
     await jup.close()
     await be.close()

@@ -44,6 +44,11 @@ class BirdeyeClient:
             "turbo", self.CU_COST_TOKEN_LIST
         )
 
+    async def can_fetch_txs(self) -> bool:
+        return self.enabled and await self._governor.has_budget(
+            "txs", self.CU_COST_TXS_TOKEN
+        )
+
     async def next_cruise_interval_sec(self, base_interval_sec: float = 95.0) -> float:
         return await self._governor.recommended_cruise_interval_sec(
             base_interval_sec=base_interval_sec,
