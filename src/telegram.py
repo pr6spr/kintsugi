@@ -39,7 +39,7 @@ def hopper_reply_markup(
     url = hopper_deep_link(mint, bot_username)
     if url is None:
         return None
-    return {"inline_keyboard": [[{"text": "⚡ Open in Hopper", "url": url}]]}
+    return {"inline_keyboard": [[{"text": "⚡ Open in Raijin", "url": url}]]}
 
 
 def build_lattice_brief(
@@ -237,7 +237,7 @@ class TelegramNotifier:
                     score.total_score,
                 )
 
-        # Dispatch the 4-line Lattice brief + `⚡ Open in Hopper` button to Lattice summary channel
+        # Dispatch the 4-line Lattice brief + `⚡ Open in Raijin` button to Lattice summary channel
         lattice_ok = False
         if self._summary_chat_id and self._summary_chat_id != self._chat_id:
             lattice_ok = await self._post_message(

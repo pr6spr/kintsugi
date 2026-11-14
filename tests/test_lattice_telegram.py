@@ -58,7 +58,7 @@ async def test_lattice_brief_format_and_dual_channel_hopper_button() -> None:
     markup = hopper_reply_markup(mint, "iradei_bot")
     assert markup == {
         "inline_keyboard": [
-            [{"text": "⚡ Open in Hopper", "url": f"https://t.me/iradei_bot?start=sc_{mint}"}]
+            [{"text": "⚡ Open in Raijin", "url": f"https://t.me/iradei_bot?start=sc_{mint}"}]
         ]
     }
 
