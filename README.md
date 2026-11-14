@@ -1,24 +1,37 @@
 # Solana Catalyst Revival Scanner (`solana-catalyst-scanner`)
 
-Sub-\$20k market cap Solana token revival scanner built for **Jupiter Developer API** + **Birdeye Lite REST API** + **PumpPortal Free WebSocket**.
+Sub-\$20k market cap Solana token revival & catalyst OG scanner (`v5.3`) built for **Jupiter Developer API** + **Birdeye Lite REST API** + **PumpPortal Free WebSocket**.
+
+## Highlights (`v5.3`)
+
+- **Two-Tier Persistent Watchlist**: `Hot` (`3s` poll) -> `Warm` (`12s` staggered 4-shard poll), `8h` unified TTL, `3h` zero-volume idle pruning, and automatic eviction of post-alert (`24h` cooldown) or escaped (`>=\$35k` MCap) runners.
+- **Stage 2 Sniper Quality Filter (`v5.3`)**:
+  - Entry MCap ceiling `<= \$20,000` (`<= \$26,000` armed ceiling), `45s` MCap & peak-retention hold confirmation (`>= 0.98x` arm / `>= 0.92x` peak), and `10-CU` pre-fire swap-tape audit (`post_wick_dump` & `sniper_flip_churn` guards with MEV-sandwiched stampede exemptions).
+  - Equalized Organic & Catalyst conviction floors (`>= \$900` 5m buy vol, `>= \$550` net inflow, `>= 5` unique accumulating buyers; `>= \$1,200` buy & `>= 7` buyers above `\$10k` MCap).
+  - Conviction score gates: `>= 64.0` for Organic (`[STRONG ORGANIC REVIVAL]` + `[HIGH CONVICTION REVIVAL]`) and `>= 72.0` for Catalyst (`[HIGH CONVICTION CATALYST]`, Canonical `OG #1–#3` with `>= 65%` cross-OG volume dominance).
+- **Strict Concurrency & Birdeye Lite CU Governance**: `AsyncRateGate` semaphore/RPS throttling + SQLite-backed daily CU sub-buckets (`40k` screener / `12k` turbo / `28k` txs = `80k/day`).
+- **Counterfactual Telemetry & Read-Only Performance Auditor**: Every Stage-1 wakeup (dispatched or shadow-suppressed) is logged to `alert_call_log` for unbiased evaluation via `scripts/audit_performance.py` (includes a `0-CU` DexScreener + GeckoTerminal graduated-pool OHLCV fallback).
 
 ## Quick Start
 
-1. Add your Birdeye Lite key to `.env`:
+1. Copy `.env.example` to `.env` and configure credentials (`chmod 600 .env`):
    ```bash
-   nano /data/home/pro/solana-catalyst-scanner/.env
-   # Set BIRDEYE_API_KEY=...
+   cp .env.example .env
+   chmod 600 .env
    ```
-2. Run tests:
+2. Run test suite:
    ```bash
-   cd /data/home/pro/solana-catalyst-scanner
-   .venv/bin/pytest -v
+   .venv/bin/pytest -q
    ```
 3. Dry-run smoke check (no Telegram pings):
    ```bash
    .venv/bin/python -m src.main --dry-run --duration-sec 60
    ```
-4. Start persistent `tmux` session with auto-restart watchdog:
+4. Deploy immutable release to user `systemd` service (`solana-catalyst-scanner.service`):
    ```bash
-   bash scripts/run_tmux.sh
+   bash scripts/release.sh
+   ```
+5. Run live performance & near-miss audit:
+   ```bash
+   .venv/bin/python scripts/audit_performance.py --version latest --since-hours 24
    ```
