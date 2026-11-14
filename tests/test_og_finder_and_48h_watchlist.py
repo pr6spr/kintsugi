@@ -308,12 +308,169 @@ async def test_multi_wave_og_sakura_passes_prefilter_and_alerts_via_tape_buyers(
 
 
 @pytest.mark.asyncio
+async def test_stale_watchlist_trimming_zero_vol_3h_cooldown_and_mcap_eviction(
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "stale_trim.sqlite"
+    cfg = ScannerConfig(db_path=db_file, sniper_mode=False)  # default 24h cooldown > 8h TTL
+    store = StateStore(db_file)
+    await store.open()
+
+    gov = BirdeyeCuGovernor(store)
+    gate = AsyncRateGate(4, 50.0)
+    jup = JupiterClient(SecretStr(""), gate)
+    be = BirdeyeClient(SecretStr(""), gate, gov)
+    rpc = SolanaRpcFallback(SecretStr(""), gate)
+    cat = CatalystDetector(cfg, store)
+
+    fired_mints: list[str] = []
+
+    async def on_alert(
+        wc: WatchedCandidate, _snap: TokenSnapshot, _score: RevivalScoreBreakdown
+    ) -> bool:
+        fired_mints.append(wc.mint)
+        return True
+
+    watcher = RevivalWatcher(cfg, store, jup, be, rpc, cat, on_alert=on_alert)
+    t0 = 1_763_300_000.0
+
+    m_dead = "DeadZeroVol3hMint1111111111111111111111111"
+    m_slow = "SlowActive6hVolMint11111111111111111111111"
+    m_moon = "EscapedAbove35kMint11111111111111111111111"
+    m_call = "Called24hCooldownMint111111111111111111111"
+
+    for m in (m_dead, m_slow, m_moon, m_call):
+        await watcher.enroll_candidate(
+            snap=TokenSnapshot(
+                mint=m,
+                symbol=m[:5].upper(),
+                name=m,
+                mcap=3200.0,
+                liquidity=3000.0,
+                usd_price=0.0000032,
+                created_at_ts=t0 - 5 * 86400.0,
+                launchpad="pump.fun",
+            ),
+            age_minutes=7200.0,
+            source_tag="catalyst:trimtest",
+            is_proactive_dormant=True,
+            forced_keyword="trimtest",
+            forced_burst_count=4,
+            og_rank=1,
+            now_ts=t0,
+        )
+    assert watcher.active_count == 4
+
+    # 1) m_call fires at t0 + 30s -> 24h cooldown outlives 8h TTL -> immediately evicted!
+    t_30s = t0 + 30.0
+
+    async def snap_at_30s(_mints: list[str]) -> dict[str, TokenSnapshot]:
+        out: dict[str, TokenSnapshot] = {}
+        for m in _mints:
+            if m == m_call:
+                out[m] = TokenSnapshot(
+                    mint=m,
+                    symbol="CALLE",
+                    name=m,
+                    mcap=6400.0,
+                    liquidity=5500.0,
+                    usd_price=0.0000064,
+                    created_at_ts=t0 - 5 * 86400.0,
+                    launchpad="pump.fun",
+                    vol_5m=650.0,
+                    buy_vol_5m=600.0,
+                    sell_vol_5m=50.0,
+                    num_organic_buyers_5m=4,
+                    price_change_5m=100.0,
+                )
+            else:
+                out[m] = TokenSnapshot(
+                    mint=m,
+                    symbol=m[:5].upper(),
+                    name=m,
+                    mcap=3200.0,
+                    liquidity=3000.0,
+                    usd_price=0.0000032,
+                    created_at_ts=t0 - 5 * 86400.0,
+                    launchpad="pump.fun",
+                )
+        return out
+
+    jup.get_by_mints = snap_at_30s  # type: ignore[method-assign]
+    assert await watcher.poll_once(now_ts=t_30s) == 1
+    assert fired_mints == [m_call]
+    assert m_call not in watcher._ring
+
+    # 2) At t0 + 3.2h:
+    #    - m_dead has $0 vol across 5m/1h/6h -> evicted!
+    #    - m_moon has mcap=$42,000 (>= $35,000) & liq=$12,000 -> evicted!
+    #    - m_slow has vol_5m=$0, vol_1h=$0, but vol_6h=$220 -> RETAINED up to 8h!
+    t_3_2h = t0 + 3.2 * 3600.0
+
+    async def snap_at_3_2h(_mints: list[str]) -> dict[str, TokenSnapshot]:
+        return {
+            m_dead: TokenSnapshot(
+                mint=m_dead,
+                symbol="DEADZ",
+                name=m_dead,
+                mcap=3100.0,
+                liquidity=2900.0,
+                usd_price=0.0000031,
+                created_at_ts=t0 - 5 * 86400.0,
+                launchpad="pump.fun",
+                vol_5m=0.0,
+                vol_1h=0.0,
+                vol_6h=0.0,
+            ),
+            m_slow: TokenSnapshot(
+                mint=m_slow,
+                symbol="SLOWA",
+                name=m_slow,
+                mcap=3900.0,
+                liquidity=3400.0,
+                usd_price=0.0000039,
+                created_at_ts=t0 - 5 * 86400.0,
+                launchpad="pump.fun",
+                vol_5m=0.0,
+                vol_1h=0.0,
+                vol_6h=220.0,
+            ),
+            m_moon: TokenSnapshot(
+                mint=m_moon,
+                symbol="ESCAP",
+                name=m_moon,
+                mcap=42000.0,
+                liquidity=12000.0,
+                usd_price=0.000042,
+                created_at_ts=t0 - 5 * 86400.0,
+                launchpad="pump.fun",
+                vol_5m=150.0,
+                vol_6h=18000.0,
+            ),
+        }
+
+    jup.get_by_mints = snap_at_3_2h  # type: ignore[method-assign]
+    # Run across all 4 warm shards so every warm candidate is evaluated
+    for idx in range(4):
+        await watcher.poll_once(now_ts=t_3_2h + idx * 3.1)
+
+    assert set(watcher._ring.keys()) == {m_slow}
+    persisted_mints = {wc.mint for wc in await store.load_watched_candidates(t_3_2h + 15.0)}
+    assert persisted_mints == {m_slow}
+
+    await jup.close()
+    await be.close()
+    await rpc.close()
+    await store.close()
+
+
+@pytest.mark.asyncio
 async def test_48h_two_tier_watchlist_hot_warm_promotion_and_sqlite_persistence(
     tmp_path: Path,
 ) -> None:
     db_file = tmp_path / "persist.sqlite"
-    cfg = ScannerConfig(db_path=db_file, sniper_mode=False)
-    assert cfg.watch_ttl_seconds == 12.0 * 3600.0
+    cfg = ScannerConfig(db_path=db_file, sniper_mode=False, alert_cooldown_seconds=1800)
+    assert cfg.watch_ttl_seconds == 8.0 * 3600.0
     assert cfg.watch_catalyst_ttl_seconds == 8.0 * 3600.0
 
     store = StateStore(db_file)
@@ -486,8 +643,8 @@ async def test_legacy_48h_ttl_clamping_and_parallel_jupiter_get_by_mints(
 
     await store.upsert_watched_candidate(_legacy_wc("Cat5hMint11111111111111111111111", 5.0, True))
     await store.upsert_watched_candidate(_legacy_wc("Cat9hExpired11111111111111111111", 9.0, True))
-    await store.upsert_watched_candidate(_legacy_wc("Org10hMint1111111111111111111111", 10.0, False))
-    await store.upsert_watched_candidate(_legacy_wc("Org14hExpired1111111111111111111", 14.0, False))
+    await store.upsert_watched_candidate(_legacy_wc("Org6hMint11111111111111111111111", 6.0, False))
+    await store.upsert_watched_candidate(_legacy_wc("Org9hExpired11111111111111111111", 9.0, False))
 
     gov = BirdeyeCuGovernor(store)
     gate = AsyncRateGate(4, 50.0)
@@ -508,13 +665,13 @@ async def test_legacy_48h_ttl_clamping_and_parallel_jupiter_get_by_mints(
     persisted = {wc.mint: wc for wc in await store.load_watched_candidates(now)}
     assert set(persisted.keys()) == {
         "Cat5hMint11111111111111111111111",
-        "Org10hMint1111111111111111111111",
+        "Org6hMint11111111111111111111111",
     }
     assert persisted["Cat5hMint11111111111111111111111"].expires_at == pytest.approx(
         (now - 5.0 * 3600.0) + 8.0 * 3600.0
     )
-    assert persisted["Org10hMint1111111111111111111111"].expires_at == pytest.approx(
-        (now - 10.0 * 3600.0) + 12.0 * 3600.0
+    assert persisted["Org6hMint11111111111111111111111"].expires_at == pytest.approx(
+        (now - 6.0 * 3600.0) + 8.0 * 3600.0
     )
 
     # Verify concurrent 100-mint chunking in JupiterClient.get_by_mints

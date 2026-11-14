@@ -276,6 +276,9 @@ class StateStore:
             return False
         return True
 
+    def cooldown_until(self, mint: str) -> float:
+        return self._alert_locks.get(mint, 0.0)
+
     def should_skip_fast(self, mint: str, now_ts: float | None = None) -> bool:
         now = now_ts if now_ts is not None else time.time()
         return (

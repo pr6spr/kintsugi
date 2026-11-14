@@ -261,7 +261,10 @@ class RevivalWatcher:
                 else self._cfg.watch_ttl_seconds
             )
             clamped_exp = min(wc.expires_at, wc.enrolled_at + ttl)
-            if clamped_exp <= now:
+            if clamped_exp <= now or (
+                self._store.is_on_cooldown(wc.mint, now)
+                and self._store.cooldown_until(wc.mint) >= clamped_exp
+            ):
                 await self._store.remove_watched_candidate(wc.mint)
                 continue
             if clamped_exp != wc.expires_at:
@@ -615,7 +618,15 @@ class RevivalWatcher:
         Candidates remain in the DB-backed watchlist until their full 48h TTL expires.
         """
         now = now_ts if now_ts is not None else time.time()
-        expired = [m for m, wc in self._ring.items() if wc.expires_at <= now]
+        expired = [
+            m
+            for m, wc in self._ring.items()
+            if wc.expires_at <= now
+            or (
+                self._store.is_on_cooldown(m, now)
+                and self._store.cooldown_until(m) >= wc.expires_at
+            )
+        ]
         for m in expired:
             self._ring.pop(m, None)
             await self._store.remove_watched_candidate(m)
@@ -689,6 +700,27 @@ class RevivalWatcher:
             snap = snapshots.get(mint)
             if snap is None:
                 continue
+
+            # Prune permanently escaped runners (> $35k MCap) and >=3h zero-trade dead watches
+            if wc.armed_at_ts == 0.0:
+                if (
+                    self._cfg.watch_evict_mcap_usd > 0.0
+                    and snap.mcap >= self._cfg.watch_evict_mcap_usd
+                    and (snap.liquidity >= 4000.0 or bool(snap.graduated_pool))
+                ):
+                    self._ring.pop(mint, None)
+                    await self._store.remove_watched_candidate(mint)
+                    continue
+                if (
+                    self._cfg.watch_idle_zero_vol_ttl_seconds > 0.0
+                    and (now - wc.enrolled_at) >= self._cfg.watch_idle_zero_vol_ttl_seconds
+                    and snap.vol_5m == 0.0
+                    and snap.vol_1h == 0.0
+                    and snap.vol_6h == 0.0
+                ):
+                    self._ring.pop(mint, None)
+                    await self._store.remove_watched_candidate(mint)
+                    continue
 
             on_cooldown = self._store.is_on_cooldown(mint, now)
             promoted = False
@@ -1092,16 +1124,19 @@ class RevivalWatcher:
             dispatched=True,
             suppressed_reason="",
         )
-        # Keep in the watchlist (demoted to Warm Tier while on 24h cooldown)
-        wc.hot_until_ts = 0.0
-        wc.entry_mcap = snap.mcap
-        wc.tape_unique_buyers = 0
-        wc.silence_verified = False
-        wc.last_tape_check_ts = 0.0
-        wc.armed_at_ts = 0.0
-        wc.armed_mcap = 0.0
-        wc.armed_peak_mcap = 0.0
-        await self._store.upsert_watched_candidate(wc)
+        if self._store.cooldown_until(wc.mint) >= wc.expires_at:
+            self._ring.pop(wc.mint, None)
+            await self._store.remove_watched_candidate(wc.mint)
+        else:
+            wc.hot_until_ts = 0.0
+            wc.entry_mcap = snap.mcap
+            wc.tape_unique_buyers = 0
+            wc.silence_verified = False
+            wc.last_tape_check_ts = 0.0
+            wc.armed_at_ts = 0.0
+            wc.armed_mcap = 0.0
+            wc.armed_peak_mcap = 0.0
+            await self._store.upsert_watched_candidate(wc)
         return True
 
     def _evaluate_sniper_gates(

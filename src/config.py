@@ -68,16 +68,17 @@ class ScannerConfig(BaseModel):
     catalyst_min_burst_multiple: float = 3.0
     catalyst_active_ttl_seconds: float = 600.0
 
-    # Two-Tier persistent watchlist (12h Organic / 8h Catalyst OG; Hot 3s -> Warm 12s) & ignition rules
+    # Two-Tier persistent watchlist (8h TTL, 3h zero-trade idle prune; Hot 3s -> Warm 12s) & ignition rules
     watch_max_candidates: int = 2400
     watch_hot_max_candidates: int = 200
     watch_hot_window_seconds: float = 900.0
     watch_proactive_idle_hot_seconds: float = 90.0
-    watch_ttl_seconds: float = 12.0 * 3600.0
+    watch_ttl_seconds: float = 8.0 * 3600.0
     watch_catalyst_ttl_seconds: float = 8.0 * 3600.0
+    watch_idle_zero_vol_ttl_seconds: float = 3.0 * 3600.0
     watch_poll_interval_sec: float = 3.0
     watch_warm_poll_interval_sec: float = 12.0
-    watch_evict_mcap_usd: float = 100000.0
+    watch_evict_mcap_usd: float = 35000.0
     min_organic_buyers: int = 3
     min_organic_buyers_with_catalyst: int = 2
     min_buy_volume_5m_usd: float = 300.0
@@ -187,7 +188,7 @@ class ScannerConfig(BaseModel):
             else raw_hopper.strip().lstrip("@")
         )
 
-        ttl_hours = _env_float("WATCH_TTL_HOURS", 12.0)
+        ttl_hours = _env_float("WATCH_TTL_HOURS", 8.0)
         cat_ttl_hours = _env_float("WATCH_CATALYST_TTL_HOURS", 8.0)
         default_ttl_sec = ttl_hours * 3600.0
         default_cat_ttl_sec = cat_ttl_hours * 3600.0
@@ -222,8 +223,12 @@ class ScannerConfig(BaseModel):
             watch_proactive_idle_hot_seconds=_env_float("WATCH_PROACTIVE_IDLE_HOT_SECONDS", 90.0),
             watch_ttl_seconds=_env_float("WATCH_TTL_SECONDS", default_ttl_sec),
             watch_catalyst_ttl_seconds=_env_float("WATCH_CATALYST_TTL_SECONDS", default_cat_ttl_sec),
+            watch_idle_zero_vol_ttl_seconds=_env_float(
+                "WATCH_IDLE_ZERO_VOL_TTL_SECONDS", 3.0 * 3600.0
+            ),
             watch_poll_interval_sec=_env_float("WATCH_POLL_INTERVAL_SEC", 3.0),
             watch_warm_poll_interval_sec=_env_float("WATCH_WARM_POLL_INTERVAL_SEC", 12.0),
+            watch_evict_mcap_usd=_env_float("WATCH_EVICT_MCAP_USD", 35000.0),
             min_organic_buyers=_env_int("MIN_ORGANIC_BUYERS", 3),
             min_organic_buyers_with_catalyst=_env_int("MIN_ORGANIC_BUYERS_WITH_CATALYST", 2),
             min_buy_volume_5m_usd=_env_float("MIN_BUY_VOLUME_5M_USD", 300.0),
