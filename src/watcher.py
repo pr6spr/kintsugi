@@ -375,6 +375,65 @@ class RevivalWatcher:
         buyers = _net_accumulating_buyers(recent_swaps, self._cfg.min_meaningful_swap_usd)
         return len(buyers), True
 
+    async def verify_pre_fire_tape(
+        self,
+        snap: TokenSnapshot,
+        now_ts: float,
+    ) -> str | None:
+        """
+        Final 10-CU swap-tape anti-PnD check executed ONLY once a Sniper setup has
+        passed all gates and completed its full 45s hold confirmation:
+          1) Rejects post-wick mid-dumps (`post_wick_dump`) where live price is >25%
+             below the highest meaningful swap execution price in the last 15 minutes
+             (e.g. bundled pump to $25k crashing back under $10k).
+          2) Rejects sniper flip-ring churn (`sniper_flip_churn`) where >=30% of
+             distinct 5m buyer wallets have already sold inside the same 5m window.
+        """
+        swaps, ok = await self._birdeye.get_recent_swaps(snap.mint, limit=50)
+        if not ok:
+            swaps, ok = await self._rpc.get_recent_activity_swaps(
+                snap.mint,
+                graduated_pool=snap.graduated_pool,
+                first_pool_id=snap.first_pool_id,
+                limit=50,
+            )
+        if not ok or not swaps:
+            return None
+
+        min_px_vol = max(10.0, self._cfg.min_meaningful_swap_usd)
+        if snap.usd_price > 0.0 and self._cfg.sniper_max_off_15m_high_pct > 0.0:
+            cutoff_15m = now_ts - 900.0
+            priced_15m = [
+                s.price_usd
+                for s in swaps
+                if cutoff_15m <= s.timestamp <= (now_ts + 15.0)
+                and s.volume_usd >= min_px_vol
+                and s.price_usd > 0.0
+            ]
+            if priced_15m:
+                max_px_15m = max(priced_15m)
+                floor_ratio = 1.0 - (self._cfg.sniper_max_off_15m_high_pct / 100.0)
+                if snap.usd_price < max_px_15m * floor_ratio:
+                    return "post_wick_dump"
+
+        if self._cfg.sniper_max_flipper_buyer_ratio > 0.0:
+            cutoff_5m = now_ts - 300.0
+            win_5m = [
+                s
+                for s in swaps
+                if cutoff_5m <= s.timestamp <= (now_ts + 15.0)
+                and s.volume_usd >= self._cfg.min_meaningful_swap_usd
+                and s.owner
+            ]
+            buyers = {s.owner for s in win_5m if s.side == "buy"}
+            sellers = {s.owner for s in win_5m if s.side == "sell"}
+            if len(buyers) >= 6:
+                flippers = buyers & sellers
+                if (len(flippers) / len(buyers)) >= self._cfg.sniper_max_flipper_buyer_ratio:
+                    return "sniper_flip_churn"
+
+        return None
+
     async def enroll_candidate(
         self,
         snap: TokenSnapshot,
@@ -666,18 +725,26 @@ class RevivalWatcher:
             return False
 
         # Early disarm check for armed Sniper setups:
-        #   - Before 15s elapsed: disarm immediately on sharp >10% dump (< 0.90x armed_mcap).
-        #   - Once 15s elapsed: require >= sniper_confirm_hold_min_ratio (0.98x) retention so fading
-        #     setups (-2%..-5%) are dropped and logged even if sells depressed buy_skew_5m.
+        #   - Before 45s elapsed: disarm immediately on >10% drop below armed_mcap or >15% rollover off armed_peak_mcap.
+        #   - Once 45s elapsed: require >= 0.98x armed_mcap AND >= 0.92x armed_peak_mcap so fading setups
+        #     and mid-hold spike-and-dumps are dropped and logged even if sells depressed buy_skew_5m.
         if self._cfg.sniper_mode and wc.armed_at_ts > 0.0:
             held_elapsed = now_ts - wc.armed_at_ts
             held_ready = held_elapsed >= self._cfg.sniper_confirm_hold_seconds
             min_hold_ratio = (
                 self._cfg.sniper_confirm_hold_min_ratio if held_ready else 0.90
             )
-            if snap.mcap < wc.armed_mcap * min_hold_ratio:
+            peak_base = max(wc.armed_peak_mcap, wc.armed_mcap)
+            min_peak_ratio = (
+                self._cfg.sniper_confirm_hold_min_peak_ratio if held_ready else 0.85
+            )
+            if (
+                snap.mcap < wc.armed_mcap * min_hold_ratio
+                or snap.mcap < peak_base * min_peak_ratio
+            ):
                 wc.armed_at_ts = 0.0
                 wc.armed_mcap = 0.0
+                wc.armed_peak_mcap = 0.0
                 if held_ready or snap.mcap < wc.entry_mcap:
                     wc.age_minutes = wc.current_age_minutes(now_ts)
                     net_b = snap.buy_vol_5m - snap.sell_vol_5m
@@ -697,6 +764,7 @@ class RevivalWatcher:
                         wc, snap, bd, eff_b, now_ts, "failed_hold_confirmation"
                     )
                 return False
+            wc.armed_peak_mcap = max(peak_base, snap.mcap)
 
         if snap.mcap > self._cfg.alert_max_market_cap_usd or snap.mcap < self._cfg.min_market_cap_usd:
             return False
@@ -834,26 +902,30 @@ class RevivalWatcher:
 
         if suppressed_reason is not None:
             # NEVER disarm an already-armed sub-$10k setup for accelerating upward (parabolic_blowoff_5m);
-            # only disarm on genuine flow collapse or exceeding the post-arm runaway ceiling ($14.5k).
+            # only disarm on genuine flow collapse, heavy sell distribution, or exceeding post-arm cap ($14.5k).
             if wc.armed_at_ts > 0.0 and suppressed_reason in (
                 "insufficient_net_inflow",
+                "heavy_sell_distribution",
+                "bundled_top_holders",
                 "underwater_dead_cat",
                 "mcap_above_sniper_cap",
                 "og_volume_split",
             ):
                 wc.armed_at_ts = 0.0
                 wc.armed_mcap = 0.0
+                wc.armed_peak_mcap = 0.0
             await self._record_shadow_suppression(
                 wc, snap, breakdown, effective_buyers, now_ts, suppressed_reason
             )
             return False
 
-        # Two-Poll Follow-Through Confirmation: filters 10s sniper pump-and-dumps AND -2%..-5% fading
-        # pokes by requiring candidate to hold >=98% of armed MCap across >=15s in the 3s Hot Tier.
+        # Multi-Poll Follow-Through Confirmation: filters 10s-40s sniper pump-and-dumps and fading
+        # pokes by requiring candidate to hold >=98% of armed MCap and >=92% of armed peak across >=45s.
         if self._cfg.sniper_mode and self._cfg.sniper_confirm_hold_seconds > 0.0:
             if not is_armed_window:
                 wc.armed_at_ts = now_ts
                 wc.armed_mcap = snap.mcap
+                wc.armed_peak_mcap = snap.mcap
                 wc.hot_until_ts = max(wc.hot_until_ts, now_ts + 300.0)
                 await self._store.upsert_watched_candidate(wc)
                 logger.info(
@@ -871,13 +943,30 @@ class RevivalWatcher:
                 if snap.mcap < wc.armed_mcap * 0.90:
                     wc.armed_at_ts = 0.0
                     wc.armed_mcap = 0.0
+                    wc.armed_peak_mcap = 0.0
                 return False
 
-            if snap.mcap < wc.armed_mcap * self._cfg.sniper_confirm_hold_min_ratio:
+            peak_base = max(wc.armed_peak_mcap, wc.armed_mcap)
+            if (
+                snap.mcap < wc.armed_mcap * self._cfg.sniper_confirm_hold_min_ratio
+                or snap.mcap < peak_base * self._cfg.sniper_confirm_hold_min_peak_ratio
+            ):
                 wc.armed_at_ts = 0.0
                 wc.armed_mcap = 0.0
+                wc.armed_peak_mcap = 0.0
                 await self._record_shadow_suppression(
                     wc, snap, breakdown, effective_buyers, now_ts, "failed_hold_confirmation"
+                )
+                return False
+
+        if self._cfg.sniper_mode:
+            tape_reject = await self.verify_pre_fire_tape(snap, now_ts)
+            if tape_reject is not None:
+                wc.armed_at_ts = 0.0
+                wc.armed_mcap = 0.0
+                wc.armed_peak_mcap = 0.0
+                await self._record_shadow_suppression(
+                    wc, snap, breakdown, effective_buyers, now_ts, tape_reject
                 )
                 return False
 
@@ -915,11 +1004,11 @@ class RevivalWatcher:
             breakdown=breakdown,
             effective_buyers_5m=effective_buyers,
             now_ts=now_ts,
-            score_version="v4" if self._cfg.sniper_mode else "v2",
+            score_version="v5" if self._cfg.sniper_mode else "v2",
             dispatched=True,
             suppressed_reason="",
         )
-        # Keep in the 48h watchlist (demoted to Warm Tier while on 24h cooldown)
+        # Keep in the watchlist (demoted to Warm Tier while on 24h cooldown)
         wc.hot_until_ts = 0.0
         wc.entry_mcap = snap.mcap
         wc.tape_unique_buyers = 0
@@ -927,6 +1016,7 @@ class RevivalWatcher:
         wc.last_tape_check_ts = 0.0
         wc.armed_at_ts = 0.0
         wc.armed_mcap = 0.0
+        wc.armed_peak_mcap = 0.0
         await self._store.upsert_watched_candidate(wc)
         return True
 
@@ -957,7 +1047,7 @@ class RevivalWatcher:
             return "underwater_dead_cat"
 
         # Only enforce parabolic_blowoff_5m on initial entry before arming; if an already-armed
-        # sub-$10k setup accelerates strongly during its 15s hold (e.g. LONGURO), that is confirmation!
+        # sub-$10k setup accelerates strongly during its 45s hold (e.g. LONGURO), that is confirmation!
         if (
             not is_armed_window
             and snap.price_change_5m > self._cfg.sniper_max_price_change_5m_pct
@@ -1007,20 +1097,38 @@ class RevivalWatcher:
         if snap.holder_count < req_holders:
             return "low_holder_breadth"
 
+        # Bundled Insider Supply Guard (e.g. Bluehaven 39.6% / ODDME 41.2% 20-wallet rug rings):
+        if snap.top_holders_pct > self._cfg.sniper_max_top_holders_pct:
+            return "bundled_top_holders"
+
+        # Clean Accumulation Skew Guard (blocks 64%-71% mid-distribution churn where snipers are already dumping):
+        min_sniper_skew = (
+            max(0.68, self._cfg.sniper_min_buy_skew - 0.06)
+            if is_armed_window
+            else self._cfg.sniper_min_buy_skew
+        )
+        if snap.buy_skew_5m < min_sniper_skew:
+            return "heavy_sell_distribution"
+
+        # 1h Overhead Supply Guard (blocks dead-cat bounces inside a 1-hour dump like HOMEBADGE -20%):
+        if not is_armed_window and snap.price_change_1h < self._cfg.sniper_min_price_change_1h_pct:
+            return "overhead_1h_supply"
+
         # Serial Bot-Deployer Factory Guard (Jupiter audit.devMints / devMigrations):
-        # Only enforced when dev still holds >0.5% supply or token is <6h fresh factory slop;
-        # 0%-dev abandoned relayer tokens (>=6h old) cannot be dev-rugged and produced 2x-3.4x runners.
-        if snap.dev_mints > self._cfg.sniper_max_solo_dev_mints and (
-            snap.dev_balance_pct > self._cfg.sniper_bot_farm_max_dev_pct
-            or wc.age_minutes < self._cfg.sniper_bot_farm_min_abandoned_age_min
-        ):
-            is_established_cto = wc.age_minutes >= 30.0 * 1440.0 and snap.holder_count >= 150
+        # Blocks >50 serial factory mints (e.g. KOKO 8028, COCO 7692, Nutella 1909, NICEJAR 3611)
+        # unless deployed via a legit high-graduation relayer OR adopted by >=120 real holders (>=6h, <=0.5% dev).
+        if snap.dev_mints > self._cfg.sniper_max_solo_dev_mints:
+            is_abandoned_community = (
+                snap.dev_balance_pct <= self._cfg.sniper_bot_farm_max_dev_pct
+                and wc.age_minutes >= self._cfg.sniper_bot_farm_min_abandoned_age_min
+                and snap.holder_count >= self._cfg.sniper_bot_farm_min_community_holders
+            )
             grad_rate = snap.dev_migrations / max(1, snap.dev_mints)
             is_legit_relayer = (
                 snap.dev_mints <= self._cfg.sniper_max_relayer_dev_mints
                 and grad_rate >= self._cfg.sniper_min_relayer_grad_rate
             )
-            if not (is_established_cto or is_legit_relayer):
+            if not (is_abandoned_community or is_legit_relayer):
                 return "bot_deployer_farm"
 
         # Wash-Bot Churn & Sybil Volume Guard (Jupiter stats5m):
@@ -1103,7 +1211,7 @@ class RevivalWatcher:
             breakdown=breakdown,
             effective_buyers_5m=effective_buyers,
             now_ts=now_ts,
-            score_version="v4",
+            score_version="v5",
             dispatched=False,
             suppressed_reason=reason,
         )

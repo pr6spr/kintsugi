@@ -257,7 +257,7 @@ async def test_sniper_mode_filters_noise_logs_shadow_counterfactuals_and_confirm
         }
 
     jup.get_by_mints = fake_get_by_mints  # type: ignore[method-assign]
-    fired = await watcher.poll_once(now_ts=t0 + 26.0)
+    fired = await watcher.poll_once(now_ts=t0 + 56.0)
     assert fired == 1
     assert dispatched_mints == ["RexSniperWinner"]
 
@@ -473,7 +473,7 @@ async def test_canonical_og_dominance_and_wash_bot_deployer_guards(
     current_map = {"CanonicalOg_1": crowned_1, "CanonicalOg_2": faded_2}
     await watcher.poll_once(now_ts=t0 + 30.0)  # Arms CanonicalOg_1
     assert dispatched == []
-    await watcher.poll_once(now_ts=t0 + 46.0)  # Confirms 16s hold -> dispatches!
+    await watcher.poll_once(now_ts=t0 + 76.0)  # Confirms 46s hold (>=45s) -> dispatches!
     assert dispatched == ["CanonicalOg_1"]
 
     # 3) Bot Deployer Factory (dev holds 3.5% > 0.5%) & Wash-Bot Churn -> MUST suppress!
@@ -516,8 +516,8 @@ async def test_canonical_og_dominance_and_wash_bot_deployer_guards(
         price_change_5m=39.0,
         dev_mints=2,
     )
-    await watcher.enroll_candidate(bot_farm, age_minutes=5760.0, now_ts=t0 + 50.0)
-    await watcher.enroll_candidate(wash_loop, age_minutes=7200.0, now_ts=t0 + 51.0)
+    await watcher.enroll_candidate(bot_farm, age_minutes=5760.0, now_ts=t0 + 80.0)
+    await watcher.enroll_candidate(wash_loop, age_minutes=7200.0, now_ts=t0 + 81.0)
     assert dispatched == ["CanonicalOg_1"]
 
     assert store._db is not None
@@ -561,7 +561,8 @@ async def test_v4_fixes_longuro_self_disarm_fading_hold_nicki_inflow_and_organic
     db_file = tmp_path / "v4_fixes.sqlite"
     cfg = ScannerConfig(db_path=db_file)
     assert cfg.sniper_confirm_hold_min_ratio == 0.98
-    assert cfg.sniper_max_price_change_5m_pct == 220.0
+    assert cfg.sniper_confirm_hold_seconds == 45.0
+    assert cfg.sniper_max_price_change_5m_pct == 105.0
 
     store = StateStore(db_file)
     await store.open()
@@ -583,7 +584,7 @@ async def test_v4_fixes_longuro_self_disarm_fading_hold_nicki_inflow_and_organic
     watcher = RevivalWatcher(cfg, store, jup, be, rpc, cat, on_alert=on_alert)
     t0 = 1_800_300_000.0
 
-    # 2) LONGURO pattern: arms at $4,351 (+86% 5m), then rips to $11,200 (+245% 5m) during 15s hold!
+    # 2) LONGURO pattern: arms at $4,351 (+86% 5m, 130 holders), then rips to $11,200 (+245% 5m) during 45s hold!
     #    Must NEVER self-disarm on parabolic_blowoff_5m or $10k cap (since <= $14.5k armed cap)!
     longuro_arm = TokenSnapshot(
         mint="LonguroMint",
@@ -594,7 +595,7 @@ async def test_v4_fixes_longuro_self_disarm_fading_hold_nicki_inflow_and_organic
         usd_price=0.000004351,
         created_at_ts=t0 - 3 * 86400.0,
         launchpad="pump.fun",
-        holder_count=22,
+        holder_count=130,
         vol_5m=780.0,
         buy_vol_5m=700.0,
         sell_vol_5m=80.0,
@@ -602,7 +603,7 @@ async def test_v4_fixes_longuro_self_disarm_fading_hold_nicki_inflow_and_organic
         price_change_5m=86.0,
         dev_balance_pct=0.0,
         dev_mints=97,
-        dev_migrations=0,  # 0% dev & >6h old -> exempted from bot_deployer_farm!
+        dev_migrations=0,  # 0% dev, >6h old, & >=120 community holders -> exempted from bot_deployer_farm!
     )
     await watcher.enroll_candidate(
         longuro_arm,
@@ -698,7 +699,7 @@ async def test_v4_fixes_longuro_self_disarm_fading_hold_nicki_inflow_and_organic
         usd_price=0.0000112,
         created_at_ts=t0 - 3 * 86400.0,
         launchpad="pump.fun",
-        holder_count=34,
+        holder_count=145,
         vol_5m=2400.0,
         buy_vol_5m=2250.0,
         sell_vol_5m=150.0,
@@ -750,7 +751,7 @@ async def test_v4_fixes_longuro_self_disarm_fading_hold_nicki_inflow_and_organic
         }
 
     jup.get_by_mints = fake_by_mints  # type: ignore[method-assign]
-    await watcher.poll_once(now_ts=t0 + 16.0)
+    await watcher.poll_once(now_ts=t0 + 46.0)
 
     assert set(dispatched) == {"LonguroMint", "NickiZeroSellMint"}
 
@@ -760,7 +761,7 @@ async def test_v4_fixes_longuro_self_disarm_fading_hold_nicki_inflow_and_organic
     ) as cur:
         log_rows = {r[0]: r for r in await cur.fetchall()}
 
-    assert log_rows["LonguroMint"][1] == "v4"
+    assert log_rows["LonguroMint"][1] == "v5"
     assert log_rows["LonguroMint"][2] == 1
     assert log_rows["LonguroMint"][4] > 0.0
     assert log_rows["NickiZeroSellMint"][2] == 1
@@ -768,6 +769,238 @@ async def test_v4_fixes_longuro_self_disarm_fading_hold_nicki_inflow_and_organic
     assert log_rows["FadingHoldMint"][3] == "failed_hold_confirmation"
     assert log_rows["FreshBotSlopMint"][2] == 0
     assert log_rows["FreshBotSlopMint"][3] == "bot_deployer_farm"
+
+    await jup.close()
+    await be.close()
+    await rpc.close()
+    await store.close()
+
+
+@pytest.mark.asyncio
+async def test_v5_anti_pump_and_dump_guards(tmp_path: Path) -> None:
+    db_file = tmp_path / "v5_anti_pnd.sqlite"
+    cfg = ScannerConfig(db_path=db_file)
+    store = StateStore(db_file)
+    await store.open()
+
+    gate = AsyncRateGate(4, 20.0)
+    jup = JupiterClient(SecretStr(""), gate)
+    be = BirdeyeClient(SecretStr(""), gate, BirdeyeCuGovernor(store))
+    rpc = SolanaRpcFallback(SecretStr(""), gate)
+    cat = CatalystDetector(cfg, store)
+
+    dispatched: list[str] = []
+
+    async def on_alert(
+        wc: WatchedCandidate, _s: TokenSnapshot, _b: RevivalScoreBreakdown
+    ) -> bool:
+        dispatched.append(wc.mint)
+        return True
+
+    watcher = RevivalWatcher(cfg, store, jup, be, rpc, cat, on_alert=on_alert)
+    t0 = 1_800_500_000.0
+
+    # 1) Immediate Sniper Gate Rejections:
+    #    - Bluehaven/ODDME 41% bundled top10
+    #    - Nutella/COCO 22-holder serial factory shell (devMints=1909, holders=55 < 120)
+    #    - Tanisha/ODDME 66% mid-distribution skew (< 74%)
+    #    - HOMEBADGE -20% 1h dead-cat bounce into overhead supply
+    #    - ODDME +165% un-armed vertical blowoff (> +105%)
+    reject_cases = [
+        TokenSnapshot(
+            mint="BundledRingMint",
+            symbol="ODDME",
+            name="Bundled Ring",
+            mcap=6100.0,
+            liquidity=4500.0,
+            usd_price=0.0000061,
+            created_at_ts=t0 - 2 * 86400.0,
+            launchpad="pump.fun",
+            holder_count=150,
+            top_holders_pct=41.2,
+            vol_5m=1800.0,
+            buy_vol_5m=1500.0,
+            sell_vol_5m=300.0,
+            num_organic_buyers_5m=8,
+            price_change_5m=55.0,
+            price_change_1h=55.0,
+        ),
+        TokenSnapshot(
+            mint="GhostFactoryMint",
+            symbol="KOKO",
+            name="Ghost Factory",
+            mcap=4500.0,
+            liquidity=3800.0,
+            usd_price=0.0000045,
+            created_at_ts=t0 - 60 * 86400.0,
+            launchpad="pump.fun",
+            holder_count=55,  # >=45 catalyst floor, but <120 community floor for devMints=8028!
+            top_holders_pct=25.0,
+            vol_5m=1100.0,
+            buy_vol_5m=950.0,
+            sell_vol_5m=150.0,
+            num_organic_buyers_5m=6,
+            price_change_5m=58.0,
+            price_change_1h=62.0,
+            dev_mints=8028,
+        ),
+        TokenSnapshot(
+            mint="MidDistributionMint",
+            symbol="TANISHA",
+            name="Mid Distribution",
+            mcap=5200.0,
+            liquidity=4200.0,
+            usd_price=0.0000052,
+            created_at_ts=t0 - 30 * 86400.0,
+            launchpad="pump.fun",
+            holder_count=250,
+            top_holders_pct=22.0,
+            vol_5m=2400.0,
+            buy_vol_5m=1600.0,
+            sell_vol_5m=800.0,  # 66.7% skew < 74%!
+            num_organic_buyers_5m=9,
+            price_change_5m=35.0,
+            price_change_1h=35.0,
+        ),
+        TokenSnapshot(
+            mint="OverheadBounceMint",
+            symbol="HOMEBADGE",
+            name="Overhead Dead Cat",
+            mcap=7800.0,
+            liquidity=5200.0,
+            usd_price=0.0000078,
+            created_at_ts=t0 - 10 * 3600.0,
+            launchpad="pump.fun",
+            holder_count=182,
+            top_holders_pct=28.0,
+            vol_5m=1300.0,
+            buy_vol_5m=1150.0,
+            sell_vol_5m=150.0,
+            num_organic_buyers_5m=8,
+            price_change_5m=48.0,
+            price_change_1h=-20.0,  # Dumped from $15k inside the past hour!
+        ),
+    ]
+    await watcher.enroll_candidate(reject_cases[0], age_minutes=2880.0, now_ts=t0)
+    await watcher.enroll_candidate(
+        reject_cases[1],
+        age_minutes=86400.0,
+        source_tag="catalyst:koko",
+        forced_keyword="koko",
+        forced_burst_count=4,
+        og_rank=1,
+        now_ts=t0 + 1.0,
+    )
+    await watcher.enroll_candidate(reject_cases[2], age_minutes=43200.0, now_ts=t0 + 2.0)
+    await watcher.enroll_candidate(reject_cases[3], age_minutes=600.0, now_ts=t0 + 3.0)
+    assert dispatched == []
+
+    # 2) Three candidates arm cleanly at t0+10:
+    #    a) PostWickDumpMint: already wicked to $16k 4 minutes ago, caught on swap tape (-60% off 15m high)!
+    #    b) FlipChurnMint: 4 of 7 (57% >= 30%) 5m buyers already dumped in same 5m window!
+    #    c) PeakRolloverMint: arms at $5,000, spikes to $9,500 at +15s, rolls over to $6,800 at +46s (<0.92x peak)!
+    #    d) TiredCleanWinner: clean organic accumulation, holds 45s, clean swap tape -> DISPATCHES!
+    def _mk_clean(mint: str, mc: float = 5600.0, px: float = 0.0000056) -> TokenSnapshot:
+        return TokenSnapshot(
+            mint=mint,
+            symbol=mint[:6].upper(),
+            name=mint,
+            mcap=mc,
+            liquidity=4600.0,
+            usd_price=px,
+            created_at_ts=t0 - 3 * 86400.0,
+            launchpad="pump.fun",
+            holder_count=218,
+            top_holders_pct=24.7,
+            vol_5m=1350.0,
+            buy_vol_5m=1150.0,
+            sell_vol_5m=200.0,
+            num_organic_buyers_5m=8,
+            price_change_5m=53.0,
+            price_change_1h=70.0,
+            dev_mints=3,
+        )
+
+    tape_by_mint: dict[str, list[SwapEvent]] = {
+        # Initial silence verification swaps (only 1 wakeup buy after long flatline)
+        m: [
+            SwapEvent("w1", t0 + 9.0, 200.0, "buy", "W1", 0.0000056),
+            SwapEvent("old", t0 - 7200.0, 50.0, "sell", "OldW", 0.0000030),
+        ]
+        for m in ("PostWickDumpMint", "FlipChurnMint", "PeakRolloverMint", "TiredCleanWinner")
+    }
+
+    async def fake_swaps(mint: str, limit: int = 30, offset: int = 0) -> tuple[list[SwapEvent], bool]:
+        return tape_by_mint.get(mint, []), True
+
+    be.get_recent_swaps = fake_swaps  # type: ignore[method-assign]
+
+    for m in ("PostWickDumpMint", "FlipChurnMint", "PeakRolloverMint", "TiredCleanWinner"):
+        await watcher.enroll_candidate(_mk_clean(m), age_minutes=4320.0, now_ts=t0 + 10.0)
+    assert dispatched == []
+
+    # At t0 + 25s (15s into hold): PeakRolloverMint spikes to $9,500!
+    snap_mid = {
+        "PostWickDumpMint": _mk_clean("PostWickDumpMint", 5800.0, 0.0000058),
+        "FlipChurnMint": _mk_clean("FlipChurnMint", 5800.0, 0.0000058),
+        "PeakRolloverMint": _mk_clean("PeakRolloverMint", 9500.0, 0.0000095),
+        "TiredCleanWinner": _mk_clean("TiredCleanWinner", 5900.0, 0.0000059),
+    }
+
+    async def fake_mints_mid(_m: list[str]) -> dict[str, TokenSnapshot]:
+        return snap_mid
+
+    jup.get_by_mints = fake_mints_mid  # type: ignore[method-assign]
+    await watcher.poll_once(now_ts=t0 + 25.0)
+    assert dispatched == []
+
+    # At t0 + 56s (46s >= 45s hold):
+    # - PostWickDumpMint had a $0.000016 swap 4m ago -> $0.0000060 is -62.5% off 15m high -> post_wick_dump!
+    tape_by_mint["PostWickDumpMint"] = [
+        SwapEvent("hi", t0 - 200.0, 450.0, "buy", "PumpRing1", 0.0000160),
+        SwapEvent("cur", t0 + 55.0, 120.0, "buy", "LateBuyer", 0.0000060),
+    ]
+    # - FlipChurnMint has 7 buyers in last 5m and 3 of them (42.8% >= 30%) already sold!
+    tape_by_mint["FlipChurnMint"] = [
+        SwapEvent(f"b{i}", t0 + 20.0 + i, 120.0, "buy", f"B{i}", 0.0000059) for i in range(7)
+    ] + [
+        SwapEvent(f"s{i}", t0 + 40.0 + i, 115.0, "sell", f"B{i}", 0.0000059) for i in range(3)
+    ]
+    # - TiredCleanWinner has 7 distinct accumulating buyers, 0 flippers, trading right at 15m high!
+    tape_by_mint["TiredCleanWinner"] = [
+        SwapEvent(f"tb{i}", t0 + 20.0 + i * 3, 160.0, "buy", f"RealBuyer{i}", 0.0000061)
+        for i in range(7)
+    ]
+
+    snap_final = {
+        "PostWickDumpMint": _mk_clean("PostWickDumpMint", 6000.0, 0.0000060),
+        "FlipChurnMint": _mk_clean("FlipChurnMint", 5900.0, 0.0000059),
+        "PeakRolloverMint": _mk_clean("PeakRolloverMint", 6800.0, 0.0000068),  # -28.4% off $9,500 peak!
+        "TiredCleanWinner": _mk_clean("TiredCleanWinner", 6150.0, 0.00000615),
+    }
+
+    async def fake_mints_final(_m: list[str]) -> dict[str, TokenSnapshot]:
+        return snap_final
+
+    jup.get_by_mints = fake_mints_final  # type: ignore[method-assign]
+    fired = await watcher.poll_once(now_ts=t0 + 56.0)
+    assert fired == 1
+    assert dispatched == ["TiredCleanWinner"]
+
+    assert store._db is not None
+    async with store._db.execute(
+        "SELECT mint, dispatched, suppressed_reason FROM alert_call_log"
+    ) as cur:
+        res_map = {r[0]: (r[1], r[2]) for r in await cur.fetchall()}
+
+    assert res_map["BundledRingMint"] == (0, "bundled_top_holders")
+    assert res_map["GhostFactoryMint"] == (0, "bot_deployer_farm")
+    assert res_map["MidDistributionMint"] == (0, "heavy_sell_distribution")
+    assert res_map["OverheadBounceMint"] == (0, "overhead_1h_supply")
+    assert res_map["PeakRolloverMint"] == (0, "failed_hold_confirmation")
+    assert res_map["PostWickDumpMint"] == (0, "post_wick_dump")
+    assert res_map["FlipChurnMint"] == (0, "sniper_flip_churn")
+    assert res_map["TiredCleanWinner"] == (1, "")
 
     await jup.close()
     await be.close()

@@ -210,6 +210,27 @@ class BirdeyeClient:
             owner = str(row.get("owner") or row.get("source") or "").strip()
             tx_hash = str(row.get("txHash") or row.get("tx_hash") or "").strip()
 
+            token_price_usd = 0.0
+            for leg_key in ("base", "quote", "from", "to"):
+                leg = row.get(leg_key)
+                if isinstance(leg, dict) and str(leg.get("address") or "") == mint:
+                    raw_px = leg.get("price") or leg.get("nearestPrice") or 0
+                    try:
+                        px_val = float(raw_px)
+                    except (TypeError, ValueError):
+                        px_val = 0.0
+                    if px_val > 0.0:
+                        token_price_usd = px_val
+                        break
+                    amt_raw = leg.get("uiAmount") or leg.get("ui_amount") or 0
+                    try:
+                        amt_val = abs(float(amt_raw))
+                    except (TypeError, ValueError):
+                        amt_val = 0.0
+                    if vol_usd > 0.0 and amt_val > 0.0:
+                        token_price_usd = vol_usd / amt_val
+                        break
+
             swaps.append(
                 SwapEvent(
                     tx_hash=tx_hash,
@@ -217,6 +238,7 @@ class BirdeyeClient:
                     volume_usd=vol_usd,
                     side=side_raw,
                     owner=owner,
+                    price_usd=token_price_usd,
                 )
             )
 

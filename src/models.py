@@ -71,6 +71,7 @@ class SwapEvent:
     volume_usd: float
     side: str = "unknown"  # "buy" | "sell" | "unknown"
     owner: str = ""
+    price_usd: float = 0.0
 
 
 @dataclass(slots=True)
@@ -107,6 +108,7 @@ class WatchedCandidate:
     last_tape_check_ts: float = 0.0
     armed_at_ts: float = 0.0
     armed_mcap: float = 0.0
+    armed_peak_mcap: float = 0.0
     last_snapshot: TokenSnapshot | None = field(default=None, repr=False)
 
     def is_hot(self, now_ts: float) -> bool:
