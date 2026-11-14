@@ -38,7 +38,7 @@ class ScannerConfig(BaseModel):
     hopper_bot_username: str = "iradei_bot"
 
     # Storage
-    db_path: Path = Path("data/catalyst_scanner.sqlite")
+    db_path: Path = Path("data/kintsugi.sqlite")
 
     # Core age & market cap bounds
     min_token_age_minutes: float = 90.0
@@ -194,7 +194,11 @@ class ScannerConfig(BaseModel):
         default_ttl_sec = ttl_hours * 3600.0
         default_cat_ttl_sec = cat_ttl_hours * 3600.0
 
-        raw_db = os.environ.get("CATALYST_DB_PATH", "data/catalyst_scanner.sqlite").strip()
+        raw_db = (
+            os.environ.get("KINTSUGI_DB_PATH")
+            or os.environ.get("CATALYST_DB_PATH")
+            or "data/kintsugi.sqlite"
+        ).strip()
         resolved_db = Path(raw_db).expanduser()
         if not resolved_db.is_absolute():
             resolved_db = (Path.cwd() / resolved_db).resolve()
@@ -298,7 +302,11 @@ class ScannerConfig(BaseModel):
             birdeye_turbo_interval_sec=_env_float("BIRDEYE_TURBO_INTERVAL_SEC", 30.0),
             birdeye_turbo_duration_sec=_env_float("BIRDEYE_TURBO_DURATION_SEC", 35.0),
             birdeye_ws_enabled=_env_bool("BIRDEYE_WS_ENABLED", False),
-            health_port=_env_int("CATALYST_HEALTH_PORT", 8795),
+            health_port=(
+                _env_int("KINTSUGI_HEALTH_PORT", 8795)
+                if os.environ.get("KINTSUGI_HEALTH_PORT") is not None
+                else _env_int("CATALYST_HEALTH_PORT", 8795)
+            ),
         )
 
     def has_birdeye(self) -> bool:

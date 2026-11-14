@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Production-safe, concurrency-gated performance & near-miss auditor for solana-catalyst-scanner.
+"""Production-safe, concurrency-gated performance & near-miss auditor for Kintsugi.
 
 Security & Operational Guarantees:
 - Opens SQLite strictly read-only (`mode=ro`) to avoid contending with the live daemon.
 - Never prints, logs, or serializes API keys, RPC URLs, bot tokens, or `.env` values.
 - Gates all network requests via `AsyncRateGate` (`JupiterClient` 0-CU batch pre-screen +
-  selective capped `1m` Birdeye OHLCV fetches).
+  selective capped `1m` Birdeye OHLCV fetches + `0-CU` DexScreener/GeckoTerminal fallback).
 """
 
 from __future__ import annotations
@@ -25,8 +25,8 @@ import time
 from typing import Any
 from zoneinfo import ZoneInfo
 
-SCANNER_DIR = Path("/data/home/pro/solana-catalyst-scanner")
-RELEASE_CURRENT = Path("/data/home/pro/solana-catalyst-scanner-release/current")
+SCANNER_DIR = Path("/data/home/pro/kintsugi")
+RELEASE_CURRENT = Path("/data/home/pro/kintsugi-release/current")
 if str(SCANNER_DIR) not in sys.path:
     sys.path.insert(0, str(SCANNER_DIR))
 
@@ -64,7 +64,7 @@ def check_service_health(health_port: int) -> dict[str, Any]:
     active_state = "unknown"
     try:
         out = subprocess.run(
-            ["systemctl", "--user", "is-active", "solana-catalyst-scanner.service"],
+            ["systemctl", "--user", "is-active", "kintsugi.service"],
             capture_output=True,
             text=True,
             timeout=5,
@@ -103,7 +103,7 @@ def get_service_start_epoch() -> float | None:
                 "systemctl",
                 "--user",
                 "show",
-                "solana-catalyst-scanner.service",
+                "kintsugi.service",
                 "-p",
                 "ActiveEnterTimestamp",
                 "--value",
@@ -137,6 +137,8 @@ def parse_armed_events(since_ts: float) -> list[dict[str, Any]]:
             [
                 "journalctl",
                 "--user",
+                "-u",
+                "kintsugi.service",
                 "-u",
                 "solana-catalyst-scanner.service",
                 "--since",
@@ -432,7 +434,9 @@ def compute_cu_summary(
 
 async def run_audit(args: argparse.Namespace) -> dict[str, Any]:
     cfg = ScannerConfig.from_env(SCANNER_DIR / ".env")
-    db_path = SCANNER_DIR / "data" / "catalyst_scanner.sqlite"
+    db_path = SCANNER_DIR / "data" / "kintsugi.sqlite"
+    if cfg.db_path.is_file():
+        db_path = cfg.db_path
     now_ts = time.time()
 
     service_health = check_service_health(cfg.health_port)
@@ -920,7 +924,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     net = report["audit_network_usage"]
 
     lines.append(
-        f"# Catalyst Scanner Audit — `{report['score_version']}` ({report['generated_at_local']} {report['timezone']})"
+        f"# Kintsugi Audit — `{report['score_version']}` ({report['generated_at_local']} {report['timezone']})"
     )
     lines.append(
         f"- **Window**: `{report['window_start_local']}` -> now (`{report['window_hours']}h`) | "
@@ -1023,7 +1027,7 @@ def render_markdown(report: dict[str, Any]) -> str:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run read-only live call, near-miss, and Birdeye CU audit for solana-catalyst-scanner."
+        description="Run read-only live call, near-miss, and Birdeye CU audit for Kintsugi."
     )
     parser.add_argument(
         "--version",

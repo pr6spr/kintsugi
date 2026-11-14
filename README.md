@@ -1,6 +1,6 @@
-# Solana Catalyst Revival Scanner (`solana-catalyst-scanner`)
+# Kintsugi (`kintsugi`)
 
-Sub-\$20k market cap Solana token revival & catalyst OG scanner (`v5.3`) built for **Jupiter Developer API** + **Birdeye Lite REST API** + **PumpPortal Free WebSocket**.
+Sub-\$20k market cap Solana dormant token revival & canonical OG catalyst scanner (`v5.3`) built for **Jupiter Developer API** + **Birdeye Lite REST API** + **PumpPortal Free WebSocket**.
 
 ## Highlights (`v5.3`)
 
@@ -27,7 +27,7 @@ Sub-\$20k market cap Solana token revival & catalyst OG scanner (`v5.3`) built f
    ```bash
    .venv/bin/python -m src.main --dry-run --duration-sec 60
    ```
-4. Deploy immutable release to user `systemd` service (`solana-catalyst-scanner.service`):
+4. Deploy immutable release to user `systemd` service (`kintsugi.service`):
    ```bash
    bash scripts/release.sh
    ```

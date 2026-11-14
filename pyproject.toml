@@ -3,9 +3,9 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "solana-catalyst-scanner"
+name = "kintsugi"
 version = "0.1.0"
-description = "Sub-$20k Solana catalyst & dormant token revival scanner"
+description = "Kintsugi — Sub-$20k Solana dormant token revival & canonical OG catalyst scanner"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

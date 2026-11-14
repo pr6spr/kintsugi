@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Freezes working-tree code into an immutable release under /data/home/pro/solana-catalyst-scanner-release,
-# runs pytest first, atomically flips `current`, restarts solana-catalyst-scanner.service, and verifies /ready.
+# Freezes working-tree code into an immutable release under /data/home/pro/kintsugi-release,
+# runs pytest first, atomically flips `current`, restarts kintsugi.service, and verifies /ready.
 #
 # Usage:
 #   bash scripts/release.sh                    # test, freeze, switch `current`, restart & verify
 #   bash scripts/release.sh --rollback <stamp> # roll back `current` to an earlier stamp & verify
 set -Eeuo pipefail
 
-PROJECT="/data/home/pro/solana-catalyst-scanner"
-RELEASES="/data/home/pro/solana-catalyst-scanner-release"
-UNIT="solana-catalyst-scanner"
+PROJECT="/data/home/pro/kintsugi"
+RELEASES="/data/home/pro/kintsugi-release"
+UNIT="kintsugi"
 PROBE_URL="http://127.0.0.1:8795/ready"
 SETTLE_S="${SETTLE_S:-20}"
 

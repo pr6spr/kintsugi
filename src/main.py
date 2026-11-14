@@ -23,7 +23,7 @@ from src.state import StateStore
 from src.telegram import TelegramNotifier
 from src.watcher import RevivalWatcher
 
-logger = logging.getLogger("catalyst_scanner")
+logger = logging.getLogger("kintsugi")
 
 
 async def _sleep_or_stop(stop_evt: asyncio.Event, seconds: float) -> bool:
@@ -182,7 +182,7 @@ async def run_scanner(cfg: ScannerConfig, dry_run: bool = False, duration_sec: f
     )
 
     logger.info(
-        "Starting Solana Catalyst Revival Scanner | dry_run=%s | sniper=%s (mc<=$%.0f/$%.0f, score>=%.0f/%.0f, hold=%.0fs) | min_age=%.0fm | watch_ttl=%.0fh/%.0fh | lattice=%s | db=%s | birdeye=%s | health_port=%s",
+        "Starting Kintsugi Revival Scanner | dry_run=%s | sniper=%s (mc<=$%.0f/$%.0f, score>=%.0f/%.0f, hold=%.0fs) | min_age=%.0fm | watch_ttl=%.0fh/%.0fh | lattice=%s | db=%s | birdeye=%s | health_port=%s",
         dry_run,
         cfg.sniper_mode,
         cfg.sniper_max_mcap_organic_usd,
@@ -329,7 +329,7 @@ async def _ingest_launch_discard(catalyst: CatalystDetector, evt) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Solana Sub-$20k Catalyst Revival Scanner")
+    parser = argparse.ArgumentParser(description="Kintsugi — Solana Sub-$20k Revival & Catalyst Scanner")
     parser.add_argument("--dry-run", action="store_true", help="Log alerts without sending Telegram messages")
     parser.add_argument("--duration-sec", type=float, default=0.0, help="Stop automatically after N seconds (0 = run forever)")
     parser.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])

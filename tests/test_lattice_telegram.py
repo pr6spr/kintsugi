@@ -81,9 +81,10 @@ async def test_lattice_brief_format_and_dual_channel_hopper_button() -> None:
     assert ok is True
     assert len(sent_payloads) == 2
 
-    # 1) Full HTML card to main alert chat + Hopper button
+    # 1) Full HTML card to main alert chat + Hopper button (with Kintsugi header)
     assert sent_payloads[0]["chat_id"] == "-1001111111"
     assert sent_payloads[0]["parse_mode"] == "HTML"
+    assert "<b>🏺 KINTSUGI · [" in sent_payloads[0]["text"]
     assert sent_payloads[0]["reply_markup"] == markup
 
     # 2) Exact 4-line Lattice brief to Lattice summary channel + Hopper button

@@ -79,7 +79,7 @@ def build_alert_html(
     skew_pct = snap.buy_skew_5m * 100.0
 
     lines = [
-        f"<b>[{html.escape(score.label)}] ${sym}</b> ({name})",
+        f"<b>🏺 KINTSUGI · [{html.escape(score.label)}] ${sym}</b> ({name})",
         f"<b>Score:</b> {score.total_score:.0f}/100 | <b>Type:</b> {age_cohort}",
         "",
         f"<b>MCap:</b> ${snap.mcap:,.0f} <i>(entry watch: ${wc.entry_mcap:,.0f})</i>",
