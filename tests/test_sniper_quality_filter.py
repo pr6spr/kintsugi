@@ -602,7 +602,7 @@ async def test_v4_fixes_longuro_self_disarm_fading_hold_nicki_inflow_and_organic
         now_ts=t0,
     )
 
-    # 4) NICKI zero-sell Organic stair-step ($780 buy / $0 sell = 100% skew, +$780 net >= $750) -> arms!
+    # 4) NICKI zero-sell Organic stair-step ($910 buy / $0 sell = 100% skew, +$910 net >= $900) -> arms!
     nicki_arm = TokenSnapshot(
         mint="NickiZeroSellMint",
         symbol="NICKI",
@@ -613,8 +613,8 @@ async def test_v4_fixes_longuro_self_disarm_fading_hold_nicki_inflow_and_organic
         created_at_ts=t0 - 19 * 86400.0,
         launchpad="pump.fun",
         holder_count=586,
-        vol_5m=780.0,
-        buy_vol_5m=780.0,
+        vol_5m=910.0,
+        buy_vol_5m=910.0,
         sell_vol_5m=0.0,
         num_organic_buyers_5m=5,
         price_change_5m=24.0,
@@ -673,8 +673,8 @@ async def test_v4_fixes_longuro_self_disarm_fading_hold_nicki_inflow_and_organic
         created_at_ts=t0 - 19 * 86400.0,
         launchpad="pump.fun",
         holder_count=588,
-        vol_5m=840.0,
-        buy_vol_5m=840.0,
+        vol_5m=960.0,
+        buy_vol_5m=960.0,
         sell_vol_5m=0.0,
         num_organic_buyers_5m=6,
         price_change_5m=28.0,
@@ -700,7 +700,7 @@ async def test_v4_fixes_longuro_self_disarm_fading_hold_nicki_inflow_and_organic
     ) as cur:
         log_rows = {r[0]: r for r in await cur.fetchall()}
 
-    assert log_rows["LonguroMint"][1] == "v5.3"
+    assert log_rows["LonguroMint"][1] == "v5.4"
     assert log_rows["LonguroMint"][2] == 1
     assert log_rows["LonguroMint"][4] > 0.0
     assert log_rows["NickiZeroSellMint"][2] == 1
@@ -924,8 +924,8 @@ async def test_v5_1_gta_20k_cap_no_holder_or_devmints_cap_and_txs_cu_fallback(
 
     db_file = tmp_path / "v5_1.sqlite"
     cfg = ScannerConfig(db_path=db_file)
-    assert cfg.birdeye_screener_daily_cu == 40000
-    assert cfg.birdeye_turbo_daily_cu == 12000
+    assert cfg.birdeye_screener_daily_cu == 48000
+    assert cfg.birdeye_turbo_daily_cu == 4000
     assert cfg.birdeye_txs_daily_cu == 28000
     assert cfg.sniper_max_mcap_organic_usd == 20000.0
     assert cfg.sniper_max_mcap_catalyst_usd == 20000.0
@@ -933,7 +933,7 @@ async def test_v5_1_gta_20k_cap_no_holder_or_devmints_cap_and_txs_cu_fallback(
     assert cfg.sniper_min_holders_organic == 0
     assert cfg.sniper_min_holders_catalyst == 0
     assert cfg.sniper_max_solo_dev_mints == 0
-    assert cfg.sniper_zero_sell_min_net_inflow_organic_usd == 750.0
+    assert cfg.sniper_zero_sell_min_net_inflow_organic_usd == 900.0
 
     store = StateStore(db_file)
     await store.open()
@@ -1081,9 +1081,9 @@ async def test_v5_1_gta_20k_cap_no_holder_or_devmints_cap_and_txs_cu_fallback(
         holder_count=18,
         top_holders_pct=21.0,
         dev_mints=420,
-        vol_5m=780.0,
-        buy_vol_5m=780.0,
-        sell_vol_5m=0.0,  # $780 >= $750 zero-sell stair-step (<= $8k MCap)!
+        vol_5m=910.0,
+        buy_vol_5m=910.0,
+        sell_vol_5m=0.0,  # $910 >= $900 zero-sell stair-step (<= $8k MCap)!
         vol_1h=780.0,
         vol_6h=780.0,
         vol_24h=780.0,
@@ -1683,11 +1683,156 @@ async def test_v5_3_catalyst_floor_equalization_and_below_72_catalyst_suppressio
     ) as cur:
         log_map = {r[0]: (r[1], r[2], r[3]) for r in await cur.fetchall()}
 
-    assert log_map["CatLowBuy720"] == ("v5.3", 0, "insufficient_buy_vol")
-    assert log_map["CatFourBuyers"] == ("v5.3", 0, "insufficient_buyers")
-    assert log_map["CatSub72Score"] == ("v5.3", 0, "score_below_sniper_min")
-    assert log_map["DogcoinStrongOrg"] == ("v5.3", 1, "")
-    assert log_map["HighConvCatWinner"] == ("v5.3", 1, "")
+    assert log_map["CatLowBuy720"] == ("v5.4", 0, "insufficient_buy_vol")
+    assert log_map["CatFourBuyers"] == ("v5.4", 0, "insufficient_buyers")
+    assert log_map["CatSub72Score"] == ("v5.4", 0, "score_below_sniper_min")
+    assert log_map["DogcoinStrongOrg"] == ("v5.4", 1, "")
+    assert log_map["HighConvCatWinner"] == ("v5.4", 1, "")
+
+    await jup.close()
+    await be.close()
+    await rpc.close()
+    await store.close()
+
+
+@pytest.mark.asyncio
+async def test_v5_4_sub900_stairstep_block_stampede_and_mid_conviction(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+
+    db_file = tmp_path / "v5_4.sqlite"
+    cfg = ScannerConfig(db_path=db_file)
+    assert cfg.sniper_zero_sell_min_net_inflow_organic_usd == 900.0
+    assert cfg.birdeye_screener_daily_cu == 48000
+    assert cfg.birdeye_turbo_daily_cu == 4000
+    assert cfg.birdeye_turbo_interval_sec == 45.0
+
+    store = StateStore(db_file)
+    await store.open()
+
+    gate = AsyncRateGate(4, 20.0)
+    jup = JupiterClient(SecretStr(""), gate)
+    be = BirdeyeClient(SecretStr(""), gate, BirdeyeCuGovernor(store))
+    rpc = SolanaRpcFallback(SecretStr(""), gate)
+    cat = CatalystDetector(cfg, store)
+
+    dispatched: list[tuple[str, float]] = []
+
+    async def on_alert(
+        wc: WatchedCandidate, _s: TokenSnapshot, bd: RevivalScoreBreakdown
+    ) -> bool:
+        dispatched.append((wc.mint, bd.total_score))
+        return True
+
+    watcher = RevivalWatcher(cfg, store, jup, be, rpc, cat, on_alert=on_alert)
+    t0 = 1_800_900_000.0
+
+    # 1) Overnight sub-$900 stair-step creeps (CI $831/$765, pumpcat $809/$809, Visitz $760/$760)
+    #    MUST all be blocked as `insufficient_buy_vol`:
+    for idx, (mint, sym, mcap, buy, sell, buyers) in enumerate(
+        [
+            ("CiThinStair", "CI", 6319.0, 831.0, 66.0, 9),
+            ("PumpcatThinStair", "pumpcat", 7868.0, 809.0, 0.0, 8),
+            ("VisitzThinStair", "Visitz", 7220.0, 760.0, 0.0, 19),
+        ]
+    ):
+        snap = TokenSnapshot(
+            mint=mint,
+            symbol=sym,
+            name=sym,
+            mcap=mcap,
+            liquidity=4500.0,
+            usd_price=mcap / 1e9,
+            created_at_ts=t0 - 12 * 3600.0,
+            launchpad="pump.fun",
+            holder_count=52,
+            top_holders_pct=25.0,
+            vol_5m=buy + sell,
+            buy_vol_5m=buy,
+            sell_vol_5m=sell,
+            num_organic_buyers_5m=buyers,
+            price_change_5m=46.0,
+            price_change_1h=46.0,
+        )
+        await watcher.enroll_candidate(snap, age_minutes=720.0, now_ts=t0 + idx)
+
+    # 2) SI (7.20x winner: $15,994 MCap, $2,231 buy, +$919 net, 63.0% MEV-sandwiched skew, 22 buyers, 730 holders)
+    #    MUST arm & dispatch inside the 64.0-80.9 Organic sweet spot!
+    si_arm = TokenSnapshot(
+        mint="SiStampedeWinner",
+        symbol="SI",
+        name="SI",
+        mcap=15994.0,
+        liquidity=10500.0,
+        usd_price=0.000015994,
+        created_at_ts=t0 - 25 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=730,
+        top_holders_pct=24.7,
+        vol_5m=3543.0,
+        buy_vol_5m=2231.0,
+        sell_vol_5m=1312.0,
+        num_organic_buyers_5m=22,
+        price_change_5m=26.1,
+        price_change_1h=91.7,
+    )
+    await watcher.enroll_candidate(si_arm, age_minutes=36000.0, now_ts=t0 + 10.0)
+    watcher._ring["SiStampedeWinner"].silence_minutes = 15000.0
+    assert watcher._ring["SiStampedeWinner"].armed_at_ts == t0 + 10.0
+
+    # 3) Optimistic (5.91x winner: $11,704 MCap, $1,381 buy, +$1,254 net, 91.6% skew, 5 buyers, 1,853 holders)
+    #    MUST arm & dispatch inside the 64.0-80.9 Organic sweet spot!
+    opt_arm = TokenSnapshot(
+        mint="OptimisticConvictionWinner",
+        symbol="Optimistic",
+        name="Optimistic",
+        mcap=11704.0,
+        liquidity=8900.0,
+        usd_price=0.000011704,
+        created_at_ts=t0 - 20 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=1853,
+        top_holders_pct=24.5,
+        vol_5m=1508.0,
+        buy_vol_5m=1381.0,
+        sell_vol_5m=127.0,
+        num_organic_buyers_5m=5,
+        price_change_5m=18.3,
+        price_change_1h=18.3,
+    )
+    await watcher.enroll_candidate(opt_arm, age_minutes=28800.0, now_ts=t0 + 11.0)
+    assert watcher._ring["OptimisticConvictionWinner"].armed_at_ts == t0 + 11.0
+
+    si_confirm = replace(si_arm, mcap=17200.0, usd_price=0.0000172, price_change_5m=34.0)
+    opt_confirm = replace(opt_arm, mcap=12600.0, usd_price=0.0000126, price_change_5m=24.0)
+
+    async def fake_by_mints(_m: list[str]) -> dict[str, TokenSnapshot]:
+        return {
+            "SiStampedeWinner": si_confirm,
+            "OptimisticConvictionWinner": opt_confirm,
+        }
+
+    jup.get_by_mints = fake_by_mints  # type: ignore[method-assign]
+    fired = await watcher.poll_once(now_ts=t0 + 58.0)
+    assert fired == 2
+
+    disp_map = dict(dispatched)
+    assert set(disp_map.keys()) == {"SiStampedeWinner", "OptimisticConvictionWinner"}
+    assert 64.0 <= disp_map["SiStampedeWinner"] <= 80.9
+    assert 64.0 <= disp_map["OptimisticConvictionWinner"] <= 80.9
+
+    assert store._db is not None
+    async with store._db.execute(
+        "SELECT mint, score_version, dispatched, suppressed_reason FROM alert_call_log"
+    ) as cur:
+        log_map = {r[0]: (r[1], r[2], r[3]) for r in await cur.fetchall()}
+
+    assert log_map["CiThinStair"] == ("v5.4", 0, "insufficient_buy_vol")
+    assert log_map["PumpcatThinStair"] == ("v5.4", 0, "insufficient_buy_vol")
+    assert log_map["VisitzThinStair"] == ("v5.4", 0, "insufficient_buy_vol")
+    assert log_map["SiStampedeWinner"] == ("v5.4", 1, "")
+    assert log_map["OptimisticConvictionWinner"] == ("v5.4", 1, "")
 
     await jup.close()
     await be.close()

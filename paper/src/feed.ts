@@ -52,6 +52,16 @@ export interface Print {
 const PUMP_VIRTUAL_SOL = 30;
 const PUMP_VIRTUAL_BASE = 1_073_000_000;
 const SOL_MINT = 'So11111111111111111111111111111111111111112';
+/** Solana launchpad bonding curves whose swap pricing follows virtual constant-product reserves rather than 50/50 AMM liquidity. */
+const VIRTUAL_CURVE_DEX_IDS = new Set([
+  'pumpfun',
+  'meteoradbc',
+  'launchlab',
+  'raydium-launchlab',
+  'letsbonk',
+  'boop',
+  'moonit',
+]);
 
 const positive = (value: unknown): number | null => {
   const n = Number(value);
@@ -78,18 +88,19 @@ export function isSweetSpotCall(call: Pick<CallRow, 'catalystEcho' | 'totalScore
   return rounded >= rule.minScore - 1e-9 && rounded <= rule.maxScore + 1e-9;
 }
 
-/** Pools whose USD liquidity follows the square root of price: pump curves, PumpSwap, Raydium's AMM and CPMM. */
+/** Pools whose USD liquidity follows the square root of price: launchpad bonding curves, PumpSwap, Raydium's AMM and CPMM. */
 export function isConstantProduct(dexId: string | undefined, labels: readonly string[] | undefined): boolean {
-  const id = (dexId ?? '').toLowerCase();
-  if (id === 'pumpfun' || id === 'pumpswap') return true;
+  const id = (dexId ?? '').trim().toLowerCase();
+  if (VIRTUAL_CURVE_DEX_IDS.has(id) || id === 'pumpswap') return true;
   if (id === 'raydium') return !(labels ?? []).some(label => /clmm/i.test(label));
   return false;
 }
 
 /**
  * Estimates constant-product pool pricing base reserve (whole tokens) and withdrawable real quote reserve (USD):
- * - On an ungraduated pump.fun bonding curve (`dexId === 'pumpfun'`, or pre-Dex `...pump` sub-$65k curve), swaps are
- *   priced on virtual reserves (`B_virt * Q_virt_sol = 30 * 1.073e9`), while real withdrawable SOL is `Q_virt - 30 SOL`.
+ * - On an ungraduated Solana launchpad bonding curve (`pumpfun`, `meteoradbc`, `launchlab`, `letsbonk`, `boop`, `moonit`,
+ *   or a pre-Dex sub-$65k curve where liquidity is missing or <55% of MCap), swaps are priced on virtual reserves
+ *   (`B_virt * Q_virt_sol = 30 * 1.073e9`), while real withdrawable SOL is `Q_virt - 30 SOL`.
  * - On a graduated / standard AMM (`pumpswap`, `raydium`, etc.), `reserveQuoteUsd = liquidityUsd / 2` and
  *   `reserveBase = reserveQuoteUsd / priceUsd`.
  */
@@ -108,21 +119,21 @@ export function estimateVenue(input: {
   const sol = positive(input.solUsd);
   const id = (input.dexId ?? '').trim().toLowerCase();
 
-  const isPumpCurve =
-    id === 'pumpfun' ||
+  const isVirtualCurve =
+    VIRTUAL_CURVE_DEX_IDS.has(id) ||
     (id === '' &&
-      input.mint.endsWith('pump') &&
-      (mcap === null || mcap < 65_000) &&
-      (liq === null || (mcap !== null && liq < mcap * 0.85)));
+      (mcap === null ? input.mint.endsWith('pump') : mcap < 65_000) &&
+      (liq === null || (mcap !== null && liq < mcap * 0.55)));
 
-  if (isPumpCurve) {
+  if (isVirtualCurve) {
     const snapRealQuote = liq !== null ? liq / 2 : 0;
     if (sol !== null) {
       const v0Usd = PUMP_VIRTUAL_SOL * sol;
       const reserveBase = Math.sqrt((PUMP_VIRTUAL_SOL * PUMP_VIRTUAL_BASE * sol) / price);
       const virtQuoteUsd = reserveBase * price;
       const curveRealQuote = Math.max(0, virtQuoteUsd - v0Usd);
-      const realQuote = Math.max(curveRealQuote, snapRealQuote);
+      const fallbackRealQuote = curveRealQuote === 0 && snapRealQuote === 0 && mcap !== null ? mcap * 0.08 : 0;
+      const realQuote = Math.max(curveRealQuote, snapRealQuote, fallbackRealQuote);
       return {
         reserveBase: Number.isFinite(reserveBase) && reserveBase > 0 ? reserveBase : null,
         reserveQuoteUsd: realQuote > 0 ? realQuote : null,
@@ -376,6 +387,7 @@ export async function dexSamples(mints: string[], at = Date.now(), jupiterApiKey
             ? (Number(s1.buyVolume ?? 0) + Number(s1.sellVolume ?? 0))
             : null;
           const graduated = Boolean(item.graduatedPool);
+          const ungraduatedCurve = !graduated && (liq === null || liq < price * 1_000_000_000 * 0.55);
           out.set(mint, {
             at,
             priceUsd: price,
@@ -387,7 +399,7 @@ export async function dexSamples(mints: string[], at = Date.now(), jupiterApiKey
             priceChange5m: finite(s5?.priceChange),
             pairAddress: item.graduatedPool ?? null,
             constantProduct: true,
-            dexId: graduated ? 'pumpswap' : mint.endsWith('pump') ? 'pumpfun' : null,
+            dexId: graduated ? 'pumpswap' : ungraduatedCurve || mint.endsWith('pump') ? 'pumpfun' : null,
           });
         }
       } catch {

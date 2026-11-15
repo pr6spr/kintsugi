@@ -121,14 +121,20 @@ class ScannerConfig(BaseModel):
     sniper_min_buy_skew: float = 0.74
     sniper_min_price_change_1h_pct: float = 0.0
     sniper_zero_sell_min_skew: float = 0.90
-    sniper_zero_sell_min_net_inflow_organic_usd: float = 750.0
+    sniper_zero_sell_min_net_inflow_organic_usd: float = 900.0
     sniper_zero_sell_max_mcap_usd: float = 8000.0
     sniper_mid_mcap_threshold_usd: float = 10000.0
     sniper_mid_mcap_min_buy_vol_usd: float = 1200.0
     sniper_mid_mcap_min_buyers: int = 7
     sniper_mid_mcap_max_1h_change_pct: float = 115.0
+    sniper_mid_conviction_max_mcap_usd: float = 15000.0
+    sniper_mid_conviction_min_net_usd: float = 1100.0
+    sniper_mid_conviction_min_skew: float = 0.88
     sniper_stampede_min_net_buyers: int = 12
     sniper_stampede_min_net_inflow_usd: float = 1200.0
+    sniper_stampede_high_vol_usd: float = 2000.0
+    sniper_stampede_high_vol_min_net_usd: float = 900.0
+    sniper_stampede_high_vol_min_buyers: int = 15
     sniper_stampede_min_buy_skew: float = 0.62
     sniper_stampede_min_hold_expansion: float = 1.05
     sniper_max_txs_per_trader_5m: float = 5.5
@@ -150,12 +156,12 @@ class ScannerConfig(BaseModel):
     birdeye_max_rps: float = 8.0
     birdeye_concurrency: int = 3
     birdeye_daily_cu_budget: int = 80000
-    birdeye_screener_daily_cu: int = 40000
-    birdeye_turbo_daily_cu: int = 12000
+    birdeye_screener_daily_cu: int = 48000
+    birdeye_turbo_daily_cu: int = 4000
     birdeye_txs_daily_cu: int = 28000
     birdeye_cruise_interval_sec: float = 95.0
-    birdeye_turbo_interval_sec: float = 30.0
-    birdeye_turbo_duration_sec: float = 35.0
+    birdeye_turbo_interval_sec: float = 45.0
+    birdeye_turbo_duration_sec: float = 50.0
     birdeye_ws_enabled: bool = False
 
     # Auxiliary zero-CU discovery cadences & health probe
@@ -272,14 +278,20 @@ class ScannerConfig(BaseModel):
             sniper_min_buy_skew=_env_float("SNIPER_MIN_BUY_SKEW", 0.74),
             sniper_min_price_change_1h_pct=_env_float("SNIPER_MIN_PRICE_CHANGE_1H_PCT", 0.0),
             sniper_zero_sell_min_skew=_env_float("SNIPER_ZERO_SELL_MIN_SKEW", 0.90),
-            sniper_zero_sell_min_net_inflow_organic_usd=_env_float("SNIPER_ZERO_SELL_MIN_NET_INFLOW_ORGANIC_USD", 750.0),
+            sniper_zero_sell_min_net_inflow_organic_usd=_env_float("SNIPER_ZERO_SELL_MIN_NET_INFLOW_ORGANIC_USD", 900.0),
             sniper_zero_sell_max_mcap_usd=_env_float("SNIPER_ZERO_SELL_MAX_MCAP_USD", 8000.0),
             sniper_mid_mcap_threshold_usd=_env_float("SNIPER_MID_MCAP_THRESHOLD_USD", 10000.0),
             sniper_mid_mcap_min_buy_vol_usd=_env_float("SNIPER_MID_MCAP_MIN_BUY_VOL_USD", 1200.0),
             sniper_mid_mcap_min_buyers=_env_int("SNIPER_MID_MCAP_MIN_BUYERS", 7),
             sniper_mid_mcap_max_1h_change_pct=_env_float("SNIPER_MID_MCAP_MAX_1H_CHANGE_PCT", 115.0),
+            sniper_mid_conviction_max_mcap_usd=_env_float("SNIPER_MID_CONVICTION_MAX_MCAP_USD", 15000.0),
+            sniper_mid_conviction_min_net_usd=_env_float("SNIPER_MID_CONVICTION_MIN_NET_USD", 1100.0),
+            sniper_mid_conviction_min_skew=_env_float("SNIPER_MID_CONVICTION_MIN_SKEW", 0.88),
             sniper_stampede_min_net_buyers=_env_int("SNIPER_STAMPEDE_MIN_NET_BUYERS", 12),
             sniper_stampede_min_net_inflow_usd=_env_float("SNIPER_STAMPEDE_MIN_NET_INFLOW_USD", 1200.0),
+            sniper_stampede_high_vol_usd=_env_float("SNIPER_STAMPEDE_HIGH_VOL_USD", 2000.0),
+            sniper_stampede_high_vol_min_net_usd=_env_float("SNIPER_STAMPEDE_HIGH_VOL_MIN_NET_USD", 900.0),
+            sniper_stampede_high_vol_min_buyers=_env_int("SNIPER_STAMPEDE_HIGH_VOL_MIN_BUYERS", 15),
             sniper_stampede_min_buy_skew=_env_float("SNIPER_STAMPEDE_MIN_BUY_SKEW", 0.62),
             sniper_stampede_min_hold_expansion=_env_float("SNIPER_STAMPEDE_MIN_HOLD_EXPANSION", 1.05),
             sniper_max_txs_per_trader_5m=_env_float("SNIPER_MAX_TXS_PER_TRADER_5M", 5.5),
@@ -295,12 +307,12 @@ class ScannerConfig(BaseModel):
             sniper_min_alert_score=_env_float("SNIPER_MIN_ALERT_SCORE", 64.0),
             sniper_min_catalyst_alert_score=_env_float("SNIPER_MIN_CATALYST_ALERT_SCORE", 72.0),
             birdeye_daily_cu_budget=_env_int("BIRDEYE_DAILY_CU_BUDGET", 80000),
-            birdeye_screener_daily_cu=_env_int("BIRDEYE_SCREENER_DAILY_CU", 40000),
-            birdeye_turbo_daily_cu=_env_int("BIRDEYE_TURBO_DAILY_CU", 12000),
+            birdeye_screener_daily_cu=_env_int("BIRDEYE_SCREENER_DAILY_CU", 48000),
+            birdeye_turbo_daily_cu=_env_int("BIRDEYE_TURBO_DAILY_CU", 4000),
             birdeye_txs_daily_cu=_env_int("BIRDEYE_TXS_DAILY_CU", 28000),
             birdeye_cruise_interval_sec=_env_float("BIRDEYE_CRUISE_INTERVAL_SEC", 95.0),
-            birdeye_turbo_interval_sec=_env_float("BIRDEYE_TURBO_INTERVAL_SEC", 30.0),
-            birdeye_turbo_duration_sec=_env_float("BIRDEYE_TURBO_DURATION_SEC", 35.0),
+            birdeye_turbo_interval_sec=_env_float("BIRDEYE_TURBO_INTERVAL_SEC", 45.0),
+            birdeye_turbo_duration_sec=_env_float("BIRDEYE_TURBO_DURATION_SEC", 50.0),
             birdeye_ws_enabled=_env_bool("BIRDEYE_WS_ENABLED", False),
             health_port=(
                 _env_int("KINTSUGI_HEALTH_PORT", 8795)

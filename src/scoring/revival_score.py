@@ -70,6 +70,10 @@ def compute_revival_score(
         mcap_pts = 6.0 * (1.0 - (mcap_usd - 5000.0) / 3000.0)
     else:
         mcap_pts = -8.0 * min(1.0, (mcap_usd - 8000.0) / 5500.0)
+        # Deep-community revivals (>=500 sticky holders, e.g. SI 730h / Optimistic 1,853h)
+        # naturally hold a $10k-$16k residual floor rather than a late bonding-curve chase:
+        if not catalyst_echo and holder_count >= 500:
+            mcap_pts *= 0.35
 
     if catalyst_echo:
         if og_rank is not None and og_rank <= 3:

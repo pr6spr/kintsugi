@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { markValue, onAssess, onPrint, openPosition, RULES } from '../src/engine.js';
-import { estimateVenue, incrementalFlow, isSweetSpotCall, KintsugiReader, type SweetSpotRule } from '../src/feed.js';
+import { estimateVenue, incrementalFlow, isConstantProduct, isSweetSpotCall, KintsugiReader, type SweetSpotRule } from '../src/feed.js';
 import { laneOf } from '../src/lane.js';
 import { boughtText } from '../src/screens.js';
 import { openSize, sizeCall, type SizingRule } from '../src/sizing.js';
@@ -169,6 +169,45 @@ test('cash gate skips a 2.5% supply buy when available cash is below the require
   const venue = estimateVenue({ priceUsd: 1.5e-5, liquidityUsd: 12_000, dexId: 'pumpswap', mint: 'MintApump', mcapUsd: 15_000, solUsd: 70 });
   const short = sizeCall({ callPrice: 1.5e-5, supply: 1_000_000_000 }, venue, 150, KINTSUGI_SIZING, FILLS);
   assert.equal(short.skip, 'cash');
+});
+
+test('non-pump launchpad bonding curves (meteoradbc, launchlab, letsbonk, pre-Dex vanity mints) price on virtual curve reserves instead of tiny real curve SOL', () => {
+  // Exact live reproduction of #2 patchbay (`HRa8h3NnN2tHLW3ndcnsrcATtMGH2i6Q54xiPaTcHbay`):
+  // DexScreener returned `dexId: 'meteoradbc'` with `liquidityUsd: null`, so `main.ts` fell back to Jupiter's
+  // real curve SOL liquidity ($1,846.63) at $9,050.56 MCap. Before Fix #1 this charged $284.11 (+25.5% impact)!
+  const callPrice = 9.050558581775055e-6;
+  const entryMcap = 9050.558581775055;
+  const supply = 1_000_000_000;
+  const solUsd = 69.68;
+
+  for (const dexId of ['meteoradbc', 'launchlab', 'raydium-launchlab', 'letsbonk', 'boop', 'moonit', null]) {
+    if (dexId !== null) assert.equal(isConstantProduct(dexId, []), true, `${dexId} is constant-product`);
+    const venue = estimateVenue({
+      priceUsd: callPrice,
+      liquidityUsd: 1846.63,
+      dexId,
+      mint: 'HRa8h3NnN2tHLW3ndcnsrcATtMGH2i6Q54xiPaTcHbay',
+      mcapUsd: entryMcap,
+      solUsd,
+    });
+    assert.ok(venue.reserveBase !== null && venue.reserveBase > 490_000_000 && venue.reserveBase < 510_000_000, `${dexId}: virtual base ${venue.reserveBase}`);
+    assert.ok(venue.reserveQuoteUsd !== null && venue.reserveQuoteUsd > 2350 && venue.reserveQuoteUsd < 2500, `${dexId}: real quote ${venue.reserveQuoteUsd}`);
+    const sized = sizeCall({ callPrice, supply }, venue, 10_000, KINTSUGI_SIZING, FILLS);
+    assert.equal(sized.skip, null);
+    assert.ok(sized.spendUsd > 238 && sized.spendUsd < 246, `${dexId}: realistic ~$243 curve spend (not $284.11): ${sized.spendUsd}`);
+  }
+
+  // Subsequent 5s DexScreener live tick on meteoradbc where `liquidityUsd === null` must still retain virtual curve reserves:
+  const liveTickVenue = estimateVenue({
+    priceUsd: callPrice * 1.25,
+    liquidityUsd: null,
+    dexId: 'meteoradbc',
+    mint: 'HRa8h3NnN2tHLW3ndcnsrcATtMGH2i6Q54xiPaTcHbay',
+    mcapUsd: entryMcap * 1.25,
+    solUsd,
+  });
+  assert.ok(liveTickVenue.reserveBase !== null && liveTickVenue.reserveBase > 430_000_000);
+  assert.ok(liveTickVenue.reserveQuoteUsd !== null && liveTickVenue.reserveQuoteUsd > 2800);
 });
 
 test('incrementalFlow integrates sell-heavy 5m windows into negative netFlow for 30m dead-tape invalidation', () => {

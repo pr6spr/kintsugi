@@ -887,12 +887,24 @@ class RevivalWatcher:
         desired_buyers = target_buyers
         if self._cfg.sniper_mode:
             if snap.mcap > self._cfg.sniper_mid_mcap_threshold_usd:
-                desired_buyers = max(desired_buyers, self._cfg.sniper_mid_mcap_min_buyers)
-            if (
-                net_buy_5m >= self._cfg.sniper_stampede_min_net_inflow_usd
-                and snap.buy_skew_5m < self._cfg.sniper_min_buy_skew
-            ):
-                desired_buyers = max(desired_buyers, self._cfg.sniper_stampede_min_net_buyers)
+                is_mid_conviction = (
+                    not wc.catalyst_echo
+                    and snap.mcap <= self._cfg.sniper_mid_conviction_max_mcap_usd
+                    and net_buy_5m >= self._cfg.sniper_mid_conviction_min_net_usd
+                    and snap.buy_skew_5m >= self._cfg.sniper_mid_conviction_min_skew
+                )
+                if not is_mid_conviction:
+                    desired_buyers = max(desired_buyers, self._cfg.sniper_mid_mcap_min_buyers)
+            if snap.buy_skew_5m < self._cfg.sniper_min_buy_skew:
+                if net_buy_5m >= self._cfg.sniper_stampede_min_net_inflow_usd:
+                    desired_buyers = max(desired_buyers, self._cfg.sniper_stampede_min_net_buyers)
+                elif (
+                    snap.buy_vol_5m >= self._cfg.sniper_stampede_high_vol_usd
+                    and net_buy_5m >= self._cfg.sniper_stampede_high_vol_min_net_usd
+                ):
+                    desired_buyers = max(
+                        desired_buyers, self._cfg.sniper_stampede_high_vol_min_buyers
+                    )
         wallet_tape_unavailable = not self._birdeye.enabled
 
         # Case A: Candidate was lazily enrolled at 0 CUs (`silence_verified == False`)
@@ -1120,7 +1132,7 @@ class RevivalWatcher:
             breakdown=breakdown,
             effective_buyers_5m=effective_buyers,
             now_ts=now_ts,
-            score_version="v5.3" if self._cfg.sniper_mode else "v2",
+            score_version="v5.4" if self._cfg.sniper_mode else "v2",
             dispatched=True,
             suppressed_reason="",
         )
@@ -1224,7 +1236,14 @@ class RevivalWatcher:
             else self._cfg.sniper_min_buyers_organic
         )
         if is_mid_mcap_entry:
-            req_buyers = max(req_buyers, self._cfg.sniper_mid_mcap_min_buyers)
+            is_mid_conviction = (
+                not wc.catalyst_echo
+                and snap.mcap <= self._cfg.sniper_mid_conviction_max_mcap_usd
+                and net_buy_5m >= self._cfg.sniper_mid_conviction_min_net_usd
+                and snap.buy_skew_5m >= self._cfg.sniper_mid_conviction_min_skew
+            )
+            if not is_mid_conviction:
+                req_buyers = max(req_buyers, self._cfg.sniper_mid_mcap_min_buyers)
         if effective_buyers < req_buyers:
             return "insufficient_buyers"
 
@@ -1241,10 +1260,14 @@ class RevivalWatcher:
             return "bundled_top_holders"
 
         # Clean Accumulation Skew Guard (blocks 64%-71% mid-distribution churn on small/medium flow,
-        # while allowing >=62% skew on high-dollar >=12-buyer stampedes sandwiched by MEV bots):
+        # while allowing >=62% skew on high-dollar >=12-buyer or >=$2k/>=15-buyer MEV-sandwiched stampedes):
         is_stampede_skew_exempt = (
             net_buy_5m >= self._cfg.sniper_stampede_min_net_inflow_usd
             and effective_buyers >= self._cfg.sniper_stampede_min_net_buyers
+        ) or (
+            snap.buy_vol_5m >= self._cfg.sniper_stampede_high_vol_usd
+            and net_buy_5m >= self._cfg.sniper_stampede_high_vol_min_net_usd
+            and effective_buyers >= self._cfg.sniper_stampede_high_vol_min_buyers
         )
         if is_stampede_skew_exempt:
             min_sniper_skew = self._cfg.sniper_stampede_min_buy_skew
@@ -1363,7 +1386,7 @@ class RevivalWatcher:
             breakdown=breakdown,
             effective_buyers_5m=effective_buyers,
             now_ts=now_ts,
-            score_version="v5.3",
+            score_version="v5.4",
             dispatched=False,
             suppressed_reason=reason,
         )
