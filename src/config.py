@@ -40,7 +40,8 @@ class ScannerConfig(BaseModel):
     # Storage
     db_path: Path = Path("data/kintsugi.sqlite")
 
-    # Core age & market cap bounds
+    # Core age, venue & market cap bounds
+    avoid_meteora: bool = True
     min_token_age_minutes: float = 90.0
     min_market_cap_usd: float = 1800.0
     ingest_max_market_cap_usd: float = 25000.0
@@ -220,6 +221,7 @@ class ScannerConfig(BaseModel):
             telegram_summary_chat_id=summary_chat_id,
             hopper_bot_username=hopper_bot,
             db_path=resolved_db,
+            avoid_meteora=_env_bool("AVOID_METEORA", True),
             min_token_age_minutes=_env_float("MIN_TOKEN_AGE_MINUTES", 90.0),
             min_market_cap_usd=_env_float("MIN_MARKET_CAP_USD", 1800.0),
             ingest_max_market_cap_usd=_env_float("INGEST_MAX_MARKET_CAP_USD", 25000.0),

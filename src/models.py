@@ -3,6 +3,24 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 
+METEORA_LAUNCHPADS: frozenset[str] = frozenset(
+    {
+        "met-dbc",
+        "meteoradbc",
+        "meteora",
+        "meteora-damm",
+        "meteora-damm-v2",
+        "meteora-dlmm",
+        "bags.fun",
+        "bags",
+        "believe",
+        "daos.fun",
+        "jup-studio",
+        "hooked",
+    }
+)
+
+
 @dataclass(slots=True)
 class TokenSnapshot:
     mint: str
@@ -15,6 +33,7 @@ class TokenSnapshot:
     first_pool_id: str | None = None
     graduated_pool: str | None = None
     launchpad: str | None = None
+    meta_launchpad: str | None = None
     holder_count: int = 0
     organic_score: float = 0.0
     vol_5m: float = 0.0
@@ -52,6 +71,14 @@ class TokenSnapshot:
         if self.created_at_ts is None or self.created_at_ts <= 0:
             return None
         return max(0.0, (now_ts - self.created_at_ts) / 60.0)
+
+    @property
+    def is_meteora_launchpad(self) -> bool:
+        lp = (self.launchpad or "").strip().lower()
+        mlp = (self.meta_launchpad or "").strip().lower()
+        if "met" in lp or "met" in mlp:
+            return True
+        return lp in METEORA_LAUNCHPADS or mlp in METEORA_LAUNCHPADS
 
 
 @dataclass(slots=True)

@@ -2079,3 +2079,165 @@ async def test_v5_5_cyberleek_organic_protection_skew_tightening_and_30k_armed_c
     await be.close()
     await rpc.close()
     await store.close()
+
+
+@pytest.mark.asyncio
+async def test_meteora_launchpad_and_pool_exclusion(tmp_path: Path) -> None:
+    from dataclasses import replace
+    import json
+    import httpx
+    from src.prefilter import evaluate_prefilter
+
+    db_file = tmp_path / "no_meteora.sqlite"
+    cfg = ScannerConfig(db_path=db_file)
+    assert cfg.avoid_meteora is True
+
+    store = StateStore(db_file)
+    await store.open()
+
+    t0 = 1_801_200_000.0
+
+    # 1) Prefilter rejects direct met-dbc (REDACTED / patchbay) AND met-dbc wrappers (bags.fun / Believe)
+    redacted_snap = TokenSnapshot(
+        mint="RedactedMetDbcMint",
+        symbol="REDACTED",
+        name="Redacted",
+        mcap=8468.0,
+        liquidity=1364.0,
+        usd_price=0.000008468,
+        created_at_ts=t0 - 2 * 86400.0,
+        launchpad="met-dbc",
+        meta_launchpad="met-dbc",
+        vol_5m=1400.0,
+        buy_vol_5m=1200.0,
+        sell_vol_5m=200.0,
+        price_change_5m=40.0,
+    )
+    bags_wrapper_snap = replace(
+        redacted_snap,
+        mint="BagsMetWrapperMint",
+        symbol="BAGS",
+        launchpad="bags.fun",
+        meta_launchpad="met-dbc",
+    )
+    assert evaluate_prefilter(redacted_snap, cfg, store, now_ts=t0).reason == "meteora_launchpad"
+    assert evaluate_prefilter(bags_wrapper_snap, cfg, store, now_ts=t0).reason == "meteora_launchpad"
+
+    # 2) Pre-fire DexScreener primary pool check blocks RINGSPAD (`launchpad="raydium-launchlab"`,
+    #    only active pool is `dexId="meteora"` DYN2 $77 liq), while preserving PumpSwap winners
+    #    that merely have a tiny $25 Meteora arb side-pool!
+    def dex_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/RingspadMetPoolMint"):
+            return httpx.Response(
+                200,
+                content=json.dumps(
+                    [
+                        {
+                            "baseToken": {"address": "RingspadMetPoolMint"},
+                            "dexId": "meteora",
+                            "labels": ["DYN2"],
+                            "liquidity": {"usd": 77.05},
+                            "volume": {"m5": 950.0},
+                        }
+                    ]
+                ).encode("utf-8"),
+            )
+        if path.endswith("/PumpSwapWithMetSidePool"):
+            return httpx.Response(
+                200,
+                content=json.dumps(
+                    [
+                        {
+                            "baseToken": {"address": "PumpSwapWithMetSidePool"},
+                            "dexId": "pumpswap",
+                            "liquidity": {"usd": 14500.0},
+                            "volume": {"m5": 2400.0},
+                        },
+                        {
+                            "baseToken": {"address": "PumpSwapWithMetSidePool"},
+                            "dexId": "meteora",
+                            "liquidity": {"usd": 25.0},
+                            "volume": {"m5": 10.0},
+                        },
+                    ]
+                ).encode("utf-8"),
+            )
+        return httpx.Response(200, content=b"[]")
+
+    dex_client = httpx.AsyncClient(transport=httpx.MockTransport(dex_handler))
+    gate = AsyncRateGate(4, 20.0)
+    jup = JupiterClient(SecretStr(""), gate)
+    be = BirdeyeClient(SecretStr(""), gate, BirdeyeCuGovernor(store))
+    rpc = SolanaRpcFallback(SecretStr(""), gate)
+    cat = CatalystDetector(cfg, store)
+
+    dispatched: list[str] = []
+
+    async def on_alert(
+        wc: WatchedCandidate, _s: TokenSnapshot, _bd: RevivalScoreBreakdown
+    ) -> bool:
+        dispatched.append(wc.mint)
+        return True
+
+    watcher = RevivalWatcher(
+        cfg, store, jup, be, rpc, cat, on_alert=on_alert, dex_http_client=dex_client
+    )
+
+    assert await watcher.enroll_candidate(redacted_snap, age_minutes=2880.0, now_ts=t0) is False
+
+    ringspad_snap = TokenSnapshot(
+        mint="RingspadMetPoolMint",
+        symbol="RINGSPAD",
+        name="Ringspad",
+        mcap=8695.0,
+        liquidity=2374.0,
+        usd_price=0.000008695,
+        created_at_ts=t0 - 5 * 86400.0,
+        launchpad="raydium-launchlab",
+        meta_launchpad="raydium-launchlab",
+        holder_count=220,
+        top_holders_pct=24.0,
+        vol_5m=1600.0,
+        buy_vol_5m=1380.0,
+        sell_vol_5m=220.0,
+        num_organic_buyers_5m=9,
+        price_change_5m=48.0,
+        price_change_1h=48.0,
+    )
+    await watcher.enroll_candidate(ringspad_snap, age_minutes=7200.0, now_ts=t0 + 1.0)
+    assert "RingspadMetPoolMint" not in watcher._ring
+
+    clean_ps_arm = replace(
+        ringspad_snap,
+        mint="PumpSwapWithMetSidePool",
+        symbol="CLEANPS",
+        launchpad="pump.fun",
+        meta_launchpad=None,
+    )
+    await watcher.enroll_candidate(clean_ps_arm, age_minutes=7200.0, now_ts=t0 + 2.0)
+    assert watcher._ring["PumpSwapWithMetSidePool"].armed_at_ts == t0 + 2.0
+
+    clean_ps_confirm = replace(clean_ps_arm, mcap=9600.0, usd_price=0.0000096)
+
+    async def fake_by_mints(_m: list[str]) -> dict[str, TokenSnapshot]:
+        return {"PumpSwapWithMetSidePool": clean_ps_confirm}
+
+    jup.get_by_mints = fake_by_mints  # type: ignore[method-assign]
+    fired = await watcher.poll_once(now_ts=t0 + 50.0)
+    assert fired == 1
+    assert dispatched == ["PumpSwapWithMetSidePool"]
+
+    assert store._db is not None
+    async with store._db.execute(
+        "SELECT mint, dispatched, suppressed_reason FROM alert_call_log"
+    ) as cur:
+        log_map = {r[0]: (r[1], r[2]) for r in await cur.fetchall()}
+    assert log_map["RingspadMetPoolMint"] == (0, "meteora_pool")
+    assert log_map["PumpSwapWithMetSidePool"] == (1, "")
+
+    await dex_client.aclose()
+    await jup.close()
+    await be.close()
+    await rpc.close()
+    await store.close()

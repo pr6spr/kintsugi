@@ -36,6 +36,11 @@ def evaluate_prefilter(
     if not sym_clean or (sym_clean.upper() == "UNKNOWN" and not name_clean):
         return PrefilterVerdict(False, "missing_metadata")
 
+    if cfg.avoid_meteora and snap.is_meteora_launchpad:
+        return PrefilterVerdict(
+            False, "meteora_launchpad", age_minutes=snap.age_minutes(now) or 0.0
+        )
+
     age_min = snap.age_minutes(now)
     if age_min is None:
         return PrefilterVerdict(False, "missing_created_at")

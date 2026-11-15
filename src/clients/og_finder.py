@@ -126,6 +126,7 @@ class OgFinder:
         gecko_gate: AsyncRateGate | None = None,
         min_age_minutes: float = 90.0,
         gecko_max_pages: int = 2,
+        avoid_meteora: bool = False,
     ) -> None:
         self._jupiter = jupiter
         self._store = store
@@ -135,6 +136,7 @@ class OgFinder:
         self._gecko_gate = gecko_gate or AsyncRateGate(max_concurrency=2, max_rps=0.4)
         self._min_age_minutes = min_age_minutes
         self._gecko_max_pages = gecko_max_pages
+        self._avoid_meteora = avoid_meteora
 
     async def close(self) -> None:
         if self._owns_client:
@@ -214,6 +216,9 @@ class OgFinder:
 
             if not snap.launchpad and hint.launchpad_hint:
                 snap.launchpad = hint.launchpad_hint
+
+            if self._avoid_meteora and snap.is_meteora_launchpad:
+                continue
 
             age_min = snap.age_minutes(now)
             if age_min is None:
@@ -317,6 +322,8 @@ class OgFinder:
             if not isinstance(pair, dict) or pair.get("chainId") != "solana":
                 continue
             dex_id = str(pair.get("dexId") or "").strip().lower()
+            if self._avoid_meteora and "met" in dex_id:
+                continue
             pair_created_ts = parse_iso_ts(pair.get("pairCreatedAt"))
             liq_obj = pair.get("liquidity") if isinstance(pair.get("liquidity"), dict) else {}
             try:
@@ -414,6 +421,8 @@ class OgFinder:
                     continue
 
                 dex_id = str(((rel.get("dex") or {}).get("data") or {}).get("id") or "").lower()
+                if self._avoid_meteora and "met" in dex_id:
+                    continue
                 created_ts = parse_iso_ts(attr.get("pool_created_at"))
                 try:
                     liq_usd = float(attr.get("reserve_in_usd") or 0.0)

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { markValue, onAssess, onPrint, openPosition, RULES } from '../src/engine.js';
-import { estimateVenue, incrementalFlow, isConstantProduct, isSweetSpotCall, KintsugiReader, type SweetSpotRule } from '../src/feed.js';
+import { estimateVenue, incrementalFlow, isConstantProduct, isMeteoraDex, isSweetSpotCall, KintsugiReader, type SweetSpotRule } from '../src/feed.js';
 import { laneOf } from '../src/lane.js';
 import { boughtText } from '../src/screens.js';
 import { openSize, sizeCall, type SizingRule } from '../src/sizing.js';
@@ -227,4 +227,13 @@ test('incrementalFlow integrates sell-heavy 5m windows into negative netFlow for
   assert.equal(sales.length, 1);
   assert.equal(sales[0]!.reason, '30m dead-tape invalidation');
   assert.equal(state.closed, true);
+});
+
+test('isMeteoraDex identifies Meteora DBC/DAMM/DLMM pool dexIds while preserving Pump/Raydium venues', () => {
+  for (const id of ['meteora', 'meteoradbc', 'meteora-damm-v2', 'meteora-dlmm', 'METEORA']) {
+    assert.equal(isMeteoraDex(id), true, `${id} must be flagged as Meteora`);
+  }
+  for (const id of ['pumpfun', 'pumpswap', 'raydium', 'launchlab', 'raydium-launchlab', 'letsbonk', null, undefined, '']) {
+    assert.equal(isMeteoraDex(id), false, `${String(id)} must NOT be flagged as Meteora`);
+  }
 });

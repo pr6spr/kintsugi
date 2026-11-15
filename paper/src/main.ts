@@ -31,6 +31,7 @@ import {
   estimateVenue,
   fetchSolUsd,
   incrementalFlow,
+  isMeteoraDex,
   isSweetSpotCall,
   KintsugiReader,
   type CallRow,
@@ -265,6 +266,18 @@ function takeCall(call: CallRow, now: number, entrySample?: LiveSample): void {
       label: call.convictionLabel,
       catalystEcho: call.catalystEcho,
       reason: call.catalystEcho ? 'catalyst' : 'score_outside_sweet_spot',
+    });
+    return;
+  }
+  if (isMeteoraDex(entrySample?.dexId)) {
+    health.filteredOut += 1;
+    log({
+      type: 'paper-filter-skip',
+      alertId: call.alertId,
+      mint: call.mint,
+      symbol: call.symbol,
+      dexId: entrySample?.dexId ?? null,
+      reason: 'meteora_pool',
     });
     return;
   }

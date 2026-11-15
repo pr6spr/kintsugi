@@ -61,6 +61,7 @@ class DiscoveryEngine:
             dex_gate=self._dex_gate,
             gecko_gate=self._gecko_gate,
             min_age_minutes=config.min_token_age_minutes,
+            avoid_meteora=config.avoid_meteora,
         )
         self._birdeye_sweep_idx = 0
         self._jup_cat_idx = 0
@@ -291,6 +292,9 @@ class DiscoveryEngine:
                     pass
 
             rels = row.get("relationships") if isinstance(row.get("relationships"), dict) else {}
+            dex_id = str(((rels.get("dex") or {}).get("data") or {}).get("id") or "").lower()
+            if self._cfg.avoid_meteora and "met" in dex_id:
+                continue
             base = ((rels.get("base_token") or {}).get("data") or {}).get("id") or ""
             if isinstance(base, str) and base.startswith("solana_"):
                 mints.append(base[len("solana_") :])

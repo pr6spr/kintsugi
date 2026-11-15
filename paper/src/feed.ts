@@ -88,6 +88,11 @@ export function isSweetSpotCall(call: Pick<CallRow, 'catalystEcho' | 'totalScore
   return rounded >= rule.minScore - 1e-9 && rounded <= rule.maxScore + 1e-9;
 }
 
+/** Whether a DexScreener `dexId` belongs to a Meteora pool (`meteora`, `meteoradbc`, `meteora-damm`, `meteora-dlmm`). */
+export function isMeteoraDex(dexId: string | null | undefined): boolean {
+  return (dexId ?? '').trim().toLowerCase().includes('met');
+}
+
 /** Pools whose USD liquidity follows the square root of price: launchpad bonding curves, PumpSwap, Raydium's AMM and CPMM. */
 export function isConstantProduct(dexId: string | undefined, labels: readonly string[] | undefined): boolean {
   const id = (dexId ?? '').trim().toLowerCase();
@@ -339,7 +344,17 @@ export async function dexSamples(mints: string[], at = Date.now(), jupiterApiKey
         const price = Number(pair.priceUsd);
         if (!mint || !Number.isFinite(price) || price <= 0) continue;
         const current = best.get(mint);
-        if (!current || Number(pair.liquidity?.usd ?? 0) > Number(current.liquidity?.usd ?? 0)) best.set(mint, pair);
+        if (!current) {
+          best.set(mint, pair);
+          continue;
+        }
+        const pairMet = isMeteoraDex(pair.dexId);
+        const curMet = isMeteoraDex(current.dexId);
+        if (curMet && !pairMet) {
+          best.set(mint, pair);
+        } else if (curMet === pairMet && Number(pair.liquidity?.usd ?? 0) > Number(current.liquidity?.usd ?? 0)) {
+          best.set(mint, pair);
+        }
       }
       for (const [mint, pair] of best) {
         const liquidity = finite(pair.liquidity?.usd);

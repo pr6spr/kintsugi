@@ -96,6 +96,7 @@ def parse_jupiter_token(item: dict[str, Any]) -> TokenSnapshot | None:
         first_pool_id=str(first_pool.get("id")).strip() if first_pool.get("id") else None,
         graduated_pool=str(item.get("graduatedPool")).strip() if item.get("graduatedPool") else None,
         launchpad=str(item.get("launchpad")).strip() if item.get("launchpad") else None,
+        meta_launchpad=str(item.get("metaLaunchpad")).strip() if item.get("metaLaunchpad") else None,
         holder_count=_i(item, "holderCount"),
         organic_score=_f(item, "organicScore"),
         vol_5m=vol_5m,

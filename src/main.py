@@ -152,6 +152,7 @@ async def run_scanner(cfg: ScannerConfig, dry_run: bool = False, duration_sec: f
         rpc_fallback=rpc_fallback,
         catalyst_detector=catalyst,
         on_alert=notifier.send_revival_alert,
+        dex_http_client=shared_http,
     )
     await watcher.hydrate_from_store()
 

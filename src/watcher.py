@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable
+import httpx
 
 from src.catalyst_detector import CatalystDetector
 from src.clients.birdeye import BirdeyeClient
@@ -10,6 +11,7 @@ from src.clients.jupiter import JupiterClient
 from src.clients.rpc_fallback import SolanaRpcFallback
 from src.config import ScannerConfig
 from src.models import SilenceAuditResult, SwapEvent, TokenSnapshot, WatchedCandidate
+from src.rate_limit import AsyncRateGate
 from src.scoring.revival_score import RevivalScoreBreakdown, compute_revival_score
 from src.state import StateStore
 
@@ -200,6 +202,8 @@ class RevivalWatcher:
     Implements Multi-OG Disambiguation & SQLite persistence across restarts/releases.
     """
 
+    DEXSCREENER_TOKENS_URL = "https://api.dexscreener.com/tokens/v1/solana"
+
     def __init__(
         self,
         config: ScannerConfig,
@@ -209,6 +213,7 @@ class RevivalWatcher:
         rpc_fallback: SolanaRpcFallback,
         catalyst_detector: CatalystDetector,
         on_alert: Callable[[WatchedCandidate, TokenSnapshot, RevivalScoreBreakdown], Awaitable[bool]],
+        dex_http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self._cfg = config
         self._store = store
@@ -217,11 +222,116 @@ class RevivalWatcher:
         self._rpc = rpc_fallback
         self._catalyst = catalyst_detector
         self._on_alert = on_alert
+        self._dex_http = dex_http_client
+        self._dex_pool_gate = AsyncRateGate(max_concurrency=2, max_rps=2.0)
+        self._meteora_pool_cache: dict[str, tuple[bool, float]] = {}
         self._ring: dict[str, WatchedCandidate] = {}
         self._warm_shard_last_ts: list[float] = []
         self._keyword_alert_history: dict[str, list[float]] = {}
         self._shadow_logged_until: dict[str, float] = {}
         self._alerts_dispatched_count: int = 0
+
+    async def is_meteora_primary_pool(self, mint: str, now_ts: float) -> bool:
+        """
+        Zero-CU DexScreener pair check right before arming/firing to catch tokens whose
+        launchpad metadata says non-Meteora (e.g. RINGSPAD `raydium-launchlab`) while their
+        only or dominant active DEX pool is actually a Meteora DAMM/DLMM/DBC pool (`meteora`, `meteoradbc`).
+        Preserves real PumpSwap/Raydium tokens that merely have a tiny Meteora arb side-pool.
+        """
+        if not self._cfg.avoid_meteora or self._dex_http is None:
+            return False
+
+        cached = self._meteora_pool_cache.get(mint)
+        if cached is not None and now_ts < cached[1]:
+            return cached[0]
+
+        if len(self._meteora_pool_cache) > 2000:
+            self._meteora_pool_cache = {
+                m: v for m, v in self._meteora_pool_cache.items() if v[1] > now_ts
+            }
+
+        url = f"{self.DEXSCREENER_TOKENS_URL}/{mint}"
+        async with self._dex_pool_gate.acquire():
+            try:
+                resp = await self._dex_http.get(
+                    url, headers={"Accept": "application/json"}
+                )
+                if resp.status_code != 200:
+                    return False
+                payload = resp.json()
+            except Exception:
+                return False
+
+        if not isinstance(payload, list):
+            return False
+
+        def _f_pair(d: Any) -> float:
+            try:
+                return float(d or 0.0)
+            except (TypeError, ValueError):
+                return 0.0
+
+        base_pairs = [
+            p
+            for p in payload
+            if isinstance(p, dict)
+            and str((p.get("baseToken") or {}).get("address") or "").strip() == mint
+        ]
+        if not base_pairs:
+            self._meteora_pool_cache[mint] = (False, now_ts + 300.0)
+            return False
+
+        met_pairs = [
+            p for p in base_pairs if "met" in str(p.get("dexId") or "").strip().lower()
+        ]
+        non_met_pairs = [
+            p
+            for p in base_pairs
+            if "met" not in str(p.get("dexId") or "").strip().lower()
+        ]
+
+        is_met = False
+        if met_pairs:
+            if not non_met_pairs:
+                is_met = True
+            else:
+                best_non_met_liq = max(
+                    _f_pair((p.get("liquidity") or {}).get("usd")) for p in non_met_pairs
+                )
+                best_met_liq = max(
+                    _f_pair((p.get("liquidity") or {}).get("usd")) for p in met_pairs
+                )
+                best_non_met_vol = max(
+                    _f_pair((p.get("volume") or {}).get("m5")) for p in non_met_pairs
+                )
+                best_met_vol = max(
+                    _f_pair((p.get("volume") or {}).get("m5")) for p in met_pairs
+                )
+                has_real_non_met = any(
+                    str(p.get("dexId") or "").strip().lower()
+                    in (
+                        "pumpfun",
+                        "pumpswap",
+                        "raydium",
+                        "launchlab",
+                        "raydium-launchlab",
+                        "letsbonk",
+                    )
+                    and (
+                        _f_pair((p.get("liquidity") or {}).get("usd")) >= 1000.0
+                        or _f_pair((p.get("volume") or {}).get("m5")) >= 250.0
+                    )
+                    for p in non_met_pairs
+                )
+                if (
+                    not has_real_non_met
+                    and best_met_liq >= best_non_met_liq
+                    and best_met_vol >= best_non_met_vol
+                ):
+                    is_met = True
+
+        self._meteora_pool_cache[mint] = (is_met, now_ts + 600.0)
+        return is_met
 
     @property
     def alerts_dispatched_count(self) -> int:
@@ -457,6 +567,11 @@ class RevivalWatcher:
         now_ts: float | None = None,
     ) -> bool:
         now = now_ts if now_ts is not None else time.time()
+        if self._cfg.avoid_meteora and snap.is_meteora_launchpad:
+            if snap.mint in self._ring:
+                self._ring.pop(snap.mint, None)
+                await self._store.remove_watched_candidate(snap.mint)
+            return False
         if self._store.should_skip_fast(snap.mint, now):
             return False
 
@@ -714,6 +829,11 @@ class RevivalWatcher:
                 continue
             snap = snapshots.get(mint)
             if snap is None:
+                continue
+
+            if self._cfg.avoid_meteora and snap.is_meteora_launchpad:
+                self._ring.pop(mint, None)
+                await self._store.remove_watched_candidate(mint)
                 continue
 
             # Prune permanently escaped runners (> $35k MCap) and >=3h zero-trade dead watches
@@ -1057,12 +1177,24 @@ class RevivalWatcher:
                 "underwater_dead_cat",
                 "mcap_above_sniper_cap",
                 "og_volume_split",
+                "meteora_pool",
             ):
                 wc.armed_at_ts = 0.0
                 wc.armed_mcap = 0.0
                 wc.armed_peak_mcap = 0.0
             await self._record_shadow_suppression(
                 wc, snap, breakdown, effective_buyers, now_ts, suppressed_reason
+            )
+            return False
+
+        if await self.is_meteora_primary_pool(wc.mint, now_ts):
+            wc.armed_at_ts = 0.0
+            wc.armed_mcap = 0.0
+            wc.armed_peak_mcap = 0.0
+            self._ring.pop(wc.mint, None)
+            await self._store.remove_watched_candidate(wc.mint)
+            await self._record_shadow_suppression(
+                wc, snap, breakdown, effective_buyers, now_ts, "meteora_pool"
             )
             return False
 
