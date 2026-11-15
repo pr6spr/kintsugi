@@ -34,6 +34,7 @@ class ScannerConfig(BaseModel):
     alchemy_rpc_url: SecretStr = Field(default=SecretStr(""))
     telegram_bot_token: SecretStr = Field(default=SecretStr(""))
     telegram_chat_id: str = ""
+    telegram_summary_chat_id: str = ""
     hopper_bot_username: str = "iradei_bot"
 
     # Storage
@@ -134,7 +135,9 @@ class ScannerConfig(BaseModel):
     sniper_stampede_high_vol_usd: float = 2000.0
     sniper_stampede_high_vol_min_net_usd: float = 900.0
     sniper_stampede_high_vol_min_buyers: int = 15
-    sniper_stampede_min_buy_skew: float = 0.62
+    sniper_stampede_min_buy_skew: float = 0.68
+    sniper_stampede_ultra_min_buyers: int = 18
+    sniper_stampede_ultra_min_buy_skew: float = 0.62
     sniper_stampede_min_hold_expansion: float = 1.05
     sniper_max_txs_per_trader_5m: float = 5.5
     sniper_min_price_change_5m_pct: float = 14.0
@@ -145,7 +148,7 @@ class ScannerConfig(BaseModel):
     sniper_confirm_hold_min_peak_ratio: float = 0.92
     sniper_max_off_15m_high_pct: float = 25.0
     sniper_max_flipper_buyer_ratio: float = 0.30
-    sniper_armed_max_mcap_usd: float = 26000.0
+    sniper_armed_max_mcap_usd: float = 30000.0
     sniper_min_alert_score: float = 64.0
     sniper_min_catalyst_alert_score: float = 72.0
 
@@ -183,6 +186,10 @@ class ScannerConfig(BaseModel):
         default_chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
         chat_id = revival_chat or default_chat
 
+        revival_summary = os.environ.get("REVIVAL_TELEGRAM_SUMMARY_CHAT_ID", "").strip()
+        default_summary = os.environ.get("TELEGRAM_SUMMARY_CHAT_ID", "").strip()
+        summary_chat_id = revival_summary or default_summary
+
         raw_hopper = os.environ.get("HOPPER_BOT_USERNAME")
         hopper_bot = (
             "iradei_bot"
@@ -210,6 +217,7 @@ class ScannerConfig(BaseModel):
             alchemy_rpc_url=SecretStr(os.environ.get("ALCHEMY_RPC_URL", "").strip()),
             telegram_bot_token=SecretStr(os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()),
             telegram_chat_id=chat_id,
+            telegram_summary_chat_id=summary_chat_id,
             hopper_bot_username=hopper_bot,
             db_path=resolved_db,
             min_token_age_minutes=_env_float("MIN_TOKEN_AGE_MINUTES", 90.0),
@@ -286,7 +294,9 @@ class ScannerConfig(BaseModel):
             sniper_stampede_high_vol_usd=_env_float("SNIPER_STAMPEDE_HIGH_VOL_USD", 2000.0),
             sniper_stampede_high_vol_min_net_usd=_env_float("SNIPER_STAMPEDE_HIGH_VOL_MIN_NET_USD", 900.0),
             sniper_stampede_high_vol_min_buyers=_env_int("SNIPER_STAMPEDE_HIGH_VOL_MIN_BUYERS", 15),
-            sniper_stampede_min_buy_skew=_env_float("SNIPER_STAMPEDE_MIN_BUY_SKEW", 0.62),
+            sniper_stampede_min_buy_skew=_env_float("SNIPER_STAMPEDE_MIN_BUY_SKEW", 0.68),
+            sniper_stampede_ultra_min_buyers=_env_int("SNIPER_STAMPEDE_ULTRA_MIN_BUYERS", 18),
+            sniper_stampede_ultra_min_buy_skew=_env_float("SNIPER_STAMPEDE_ULTRA_MIN_BUY_SKEW", 0.62),
             sniper_stampede_min_hold_expansion=_env_float("SNIPER_STAMPEDE_MIN_HOLD_EXPANSION", 1.05),
             sniper_max_txs_per_trader_5m=_env_float("SNIPER_MAX_TXS_PER_TRADER_5M", 5.5),
             sniper_min_price_change_5m_pct=_env_float("SNIPER_MIN_PRICE_CHANGE_5M_PCT", 14.0),
@@ -297,7 +307,7 @@ class ScannerConfig(BaseModel):
             sniper_confirm_hold_min_peak_ratio=_env_float("SNIPER_CONFIRM_HOLD_MIN_PEAK_RATIO", 0.92),
             sniper_max_off_15m_high_pct=_env_float("SNIPER_MAX_OFF_15M_HIGH_PCT", 25.0),
             sniper_max_flipper_buyer_ratio=_env_float("SNIPER_MAX_FLIPPER_BUYER_RATIO", 0.30),
-            sniper_armed_max_mcap_usd=_env_float("SNIPER_ARMED_MAX_MCAP_USD", 26000.0),
+            sniper_armed_max_mcap_usd=_env_float("SNIPER_ARMED_MAX_MCAP_USD", 30000.0),
             sniper_min_alert_score=_env_float("SNIPER_MIN_ALERT_SCORE", 64.0),
             sniper_min_catalyst_alert_score=_env_float("SNIPER_MIN_CATALYST_ALERT_SCORE", 72.0),
             birdeye_daily_cu_budget=_env_int("BIRDEYE_DAILY_CU_BUDGET", 80000),
@@ -328,5 +338,5 @@ class ScannerConfig(BaseModel):
     def has_telegram(self) -> bool:
         return bool(
             self.telegram_bot_token.get_secret_value()
-            and self.telegram_chat_id
+            and (self.telegram_chat_id or self.telegram_summary_chat_id)
         )

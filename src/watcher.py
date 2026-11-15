@@ -465,6 +465,21 @@ class RevivalWatcher:
             matched = True
             kw = forced_keyword
             count = max(count, forced_burst_count)
+        elif matched and self._cfg.sniper_mode:
+            eff_og_rank = og_rank
+            if eff_og_rank is None and snap.mint in self._ring:
+                eff_og_rank = self._ring[snap.mint].og_rank
+            eff_age_min = (
+                self._ring[snap.mint].current_age_minutes(now)
+                if snap.mint in self._ring
+                else age_minutes
+            )
+            # Protect sub-14d unranked Organic revivals (e.g. CYBERLEEK 142m) from being
+            # poisoned into `unranked_catalyst_not_ancient` when copycat slops copy their ticker!
+            if eff_og_rank is None and eff_age_min < 14.0 * 1440.0:
+                matched = False
+                kw = None
+                count = 0
 
         ttl = (
             self._cfg.watch_catalyst_ttl_seconds
@@ -724,8 +739,14 @@ class RevivalWatcher:
 
             on_cooldown = self._store.is_on_cooldown(mint, now)
             promoted = False
-            # Refresh catalyst match in case slop bots reacted AFTER wakeup started or hours later!
-            if not wc.catalyst_echo:
+            # Refresh catalyst match in case slop bots reacted AFTER wakeup started or hours later,
+            # while protecting <14d unranked Organic revivals (e.g. CYBERLEEK) from copycat poisoning!
+            can_match_catalyst = (
+                not self._cfg.sniper_mode
+                or wc.og_rank is not None
+                or wc.current_age_minutes(now) >= 14.0 * 1440.0
+            )
+            if not wc.catalyst_echo and can_match_catalyst:
                 matched, kw, count = self._catalyst.match_candidate(snap.symbol, snap.name, now)
                 if matched:
                     wc.catalyst_echo = True
@@ -1132,7 +1153,7 @@ class RevivalWatcher:
             breakdown=breakdown,
             effective_buyers_5m=effective_buyers,
             now_ts=now_ts,
-            score_version="v5.4" if self._cfg.sniper_mode else "v2",
+            score_version="v5.5" if self._cfg.sniper_mode else "v2",
             dispatched=True,
             suppressed_reason="",
         )
@@ -1259,8 +1280,9 @@ class RevivalWatcher:
         if snap.top_holders_pct > self._cfg.sniper_max_top_holders_pct:
             return "bundled_top_holders"
 
-        # Clean Accumulation Skew Guard (blocks 64%-71% mid-distribution churn on small/medium flow,
-        # while allowing >=62% skew on high-dollar >=12-buyer or >=$2k/>=15-buyer MEV-sandwiched stampedes):
+        # Clean Accumulation Skew Guard (blocks 63%-71% mid-distribution churn on small/medium flow
+        # and Catalyst bounces like Brian 63.8%, while allowing >=68% on 12-17 buyer stampedes and
+        # >=62% strictly on >=18-buyer Organic MEV-sandwiched stampedes like SHIT/SI):
         is_stampede_skew_exempt = (
             net_buy_5m >= self._cfg.sniper_stampede_min_net_inflow_usd
             and effective_buyers >= self._cfg.sniper_stampede_min_net_buyers
@@ -1269,10 +1291,19 @@ class RevivalWatcher:
             and net_buy_5m >= self._cfg.sniper_stampede_high_vol_min_net_usd
             and effective_buyers >= self._cfg.sniper_stampede_high_vol_min_buyers
         )
-        if is_stampede_skew_exempt:
+        if (
+            not wc.catalyst_echo
+            and is_stampede_skew_exempt
+            and effective_buyers >= self._cfg.sniper_stampede_ultra_min_buyers
+        ):
+            min_sniper_skew = self._cfg.sniper_stampede_ultra_min_buy_skew
+        elif is_stampede_skew_exempt:
             min_sniper_skew = self._cfg.sniper_stampede_min_buy_skew
         elif is_armed_window:
-            min_sniper_skew = max(0.68, self._cfg.sniper_min_buy_skew - 0.06)
+            if effective_buyers >= 15:
+                min_sniper_skew = max(0.70, self._cfg.sniper_min_buy_skew - 0.04)
+            else:
+                min_sniper_skew = max(0.72, self._cfg.sniper_min_buy_skew - 0.02)
         else:
             min_sniper_skew = self._cfg.sniper_min_buy_skew
         if snap.buy_skew_5m < min_sniper_skew:
@@ -1386,7 +1417,7 @@ class RevivalWatcher:
             breakdown=breakdown,
             effective_buyers_5m=effective_buyers,
             now_ts=now_ts,
-            score_version="v5.4",
+            score_version="v5.5",
             dispatched=False,
             suppressed_reason=reason,
         )

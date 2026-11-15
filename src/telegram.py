@@ -97,21 +97,54 @@ def build_alert_html(
     return "\n".join(lines)
 
 
+def build_summary_brief_html(
+    wc: WatchedCandidate,
+    snap: TokenSnapshot,
+    score: RevivalScoreBreakdown,
+) -> str:
+    sym = html.escape(snap.symbol or wc.symbol or "UNKNOWN")
+    name = html.escape(snap.name or wc.name or "")
+    mint = html.escape(wc.mint)
+
+    age_cohort = "Same-Day Lore" if wc.age_minutes < 1440.0 else "Dormant OG"
+    if wc.og_rank is not None:
+        age_cohort = f"{age_cohort} · OG #{wc.og_rank}"
+
+    header = f"<b>🏺 KINTSUGI · [{html.escape(score.label)}] ${sym}</b>"
+    if name:
+        header = f"{header} ({name})"
+
+    return "\n".join(
+        [
+            header,
+            f"<b>Score:</b> {score.total_score:.0f}/100 | <b>Type:</b> {age_cohort}",
+            "",
+            f"<code>{mint}</code>",
+        ]
+    )
+
+
 class TelegramNotifier:
     def __init__(
         self,
         bot_token: SecretStr,
         chat_id: str,
+        summary_chat_id: str = "",
         hopper_bot_username: str = "iradei_bot",
         dry_run: bool = False,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self._token = bot_token
         self._chat_id = chat_id.strip()
+        self._summary_chat_id = summary_chat_id.strip()
         self._hopper_bot = hopper_bot_username.strip().lstrip("@")
         self._dry_run = dry_run
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(timeout=10.0)
+
+    @property
+    def summary_enabled(self) -> bool:
+        return bool(self._summary_chat_id and self._summary_chat_id != self._chat_id)
 
     async def close(self) -> None:
         if self._owns_client:
@@ -184,24 +217,39 @@ class TelegramNotifier:
             return True
 
         token_val = self._token.get_secret_value()
-        if not token_val or not self._chat_id:
+        if not token_val or (not self._chat_id and not self._summary_chat_id):
             logger.warning("Telegram credentials missing; logging alert locally only")
             logger.info("ALERT: %s (%s) MC=$%.0f Score=%.1f", snap.symbol, wc.mint, snap.mcap, score.total_score)
             return True
 
-        main_ok = await self._post_message(
-            chat_id=self._chat_id,
-            text=msg_html,
-            parse_mode="HTML",
-            reply_markup=markup,
-        )
-        if main_ok:
+        main_ok = False
+        if self._chat_id:
+            main_ok = await self._post_message(
+                chat_id=self._chat_id,
+                text=msg_html,
+                parse_mode="HTML",
+                reply_markup=markup,
+            )
+
+        summary_ok = False
+        if self._summary_chat_id and self._summary_chat_id != self._chat_id:
+            brief_html = build_summary_brief_html(wc, snap, score)
+            summary_ok = await self._post_message(
+                chat_id=self._summary_chat_id,
+                text=brief_html,
+                parse_mode="HTML",
+                reply_markup=markup,
+            )
+
+        if main_ok or summary_ok:
             logger.info(
-                "DISPATCHED ALERT: %s (%s) | MC=$%.0f | Score=%.1f",
+                "DISPATCHED ALERT: %s (%s) | MC=$%.0f | Score=%.1f | main=%s | summary=%s",
                 snap.symbol,
                 wc.mint[:8],
                 snap.mcap,
                 score.total_score,
+                main_ok,
+                summary_ok if self.summary_enabled else "off",
             )
 
-        return main_ok
+        return main_ok or summary_ok

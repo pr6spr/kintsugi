@@ -700,7 +700,7 @@ async def test_v4_fixes_longuro_self_disarm_fading_hold_nicki_inflow_and_organic
     ) as cur:
         log_rows = {r[0]: r for r in await cur.fetchall()}
 
-    assert log_rows["LonguroMint"][1] == "v5.4"
+    assert log_rows["LonguroMint"][1] == "v5.5"
     assert log_rows["LonguroMint"][2] == 1
     assert log_rows["LonguroMint"][4] > 0.0
     assert log_rows["NickiZeroSellMint"][2] == 1
@@ -929,7 +929,7 @@ async def test_v5_1_gta_20k_cap_no_holder_or_devmints_cap_and_txs_cu_fallback(
     assert cfg.birdeye_txs_daily_cu == 28000
     assert cfg.sniper_max_mcap_organic_usd == 20000.0
     assert cfg.sniper_max_mcap_catalyst_usd == 20000.0
-    assert cfg.sniper_armed_max_mcap_usd == 26000.0
+    assert cfg.sniper_armed_max_mcap_usd == 30000.0
     assert cfg.sniper_min_holders_organic == 0
     assert cfg.sniper_min_holders_catalyst == 0
     assert cfg.sniper_max_solo_dev_mints == 0
@@ -1683,11 +1683,11 @@ async def test_v5_3_catalyst_floor_equalization_and_below_72_catalyst_suppressio
     ) as cur:
         log_map = {r[0]: (r[1], r[2], r[3]) for r in await cur.fetchall()}
 
-    assert log_map["CatLowBuy720"] == ("v5.4", 0, "insufficient_buy_vol")
-    assert log_map["CatFourBuyers"] == ("v5.4", 0, "insufficient_buyers")
-    assert log_map["CatSub72Score"] == ("v5.4", 0, "score_below_sniper_min")
-    assert log_map["DogcoinStrongOrg"] == ("v5.4", 1, "")
-    assert log_map["HighConvCatWinner"] == ("v5.4", 1, "")
+    assert log_map["CatLowBuy720"] == ("v5.5", 0, "insufficient_buy_vol")
+    assert log_map["CatFourBuyers"] == ("v5.5", 0, "insufficient_buyers")
+    assert log_map["CatSub72Score"] == ("v5.5", 0, "score_below_sniper_min")
+    assert log_map["DogcoinStrongOrg"] == ("v5.5", 1, "")
+    assert log_map["HighConvCatWinner"] == ("v5.5", 1, "")
 
     await jup.close()
     await be.close()
@@ -1828,11 +1828,252 @@ async def test_v5_4_sub900_stairstep_block_stampede_and_mid_conviction(
     ) as cur:
         log_map = {r[0]: (r[1], r[2], r[3]) for r in await cur.fetchall()}
 
-    assert log_map["CiThinStair"] == ("v5.4", 0, "insufficient_buy_vol")
-    assert log_map["PumpcatThinStair"] == ("v5.4", 0, "insufficient_buy_vol")
-    assert log_map["VisitzThinStair"] == ("v5.4", 0, "insufficient_buy_vol")
-    assert log_map["SiStampedeWinner"] == ("v5.4", 1, "")
-    assert log_map["OptimisticConvictionWinner"] == ("v5.4", 1, "")
+    assert log_map["CiThinStair"] == ("v5.5", 0, "insufficient_buy_vol")
+    assert log_map["PumpcatThinStair"] == ("v5.5", 0, "insufficient_buy_vol")
+    assert log_map["VisitzThinStair"] == ("v5.5", 0, "insufficient_buy_vol")
+    assert log_map["SiStampedeWinner"] == ("v5.5", 1, "")
+    assert log_map["OptimisticConvictionWinner"] == ("v5.5", 1, "")
+
+    await jup.close()
+    await be.close()
+    await rpc.close()
+    await store.close()
+
+
+@pytest.mark.asyncio
+async def test_v5_5_cyberleek_organic_protection_skew_tightening_and_30k_armed_cap(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+    from src.models import NewLaunchEvent
+
+    db_file = tmp_path / "v5_5.sqlite"
+    cfg = ScannerConfig(db_path=db_file)
+    assert cfg.sniper_stampede_min_buy_skew == 0.68
+    assert cfg.sniper_stampede_ultra_min_buyers == 18
+    assert cfg.sniper_stampede_ultra_min_buy_skew == 0.62
+    assert cfg.sniper_armed_max_mcap_usd == 30000.0
+
+    store = StateStore(db_file)
+    await store.open()
+
+    gate = AsyncRateGate(4, 20.0)
+    jup = JupiterClient(SecretStr(""), gate)
+    be = BirdeyeClient(SecretStr(""), gate, BirdeyeCuGovernor(store))
+    rpc = SolanaRpcFallback(SecretStr(""), gate)
+    cat = CatalystDetector(cfg, store)
+
+    dispatched: list[tuple[str, float, bool]] = []
+
+    async def on_alert(
+        wc: WatchedCandidate, _s: TokenSnapshot, bd: RevivalScoreBreakdown
+    ) -> bool:
+        dispatched.append((wc.mint, bd.total_score, wc.catalyst_echo))
+        return True
+
+    watcher = RevivalWatcher(cfg, store, jup, be, rpc, cat, on_alert=on_alert)
+    t0 = 1_801_000_000.0
+
+    # Simulate copycat slops launching `CYBERLEEK` in 90s AFTER organic runner started moving:
+    for idx in range(5):
+        await cat.ingest_launch(
+            NewLaunchEvent(
+                mint=f"CyberleekCopycat{idx}",
+                symbol="CYBERLEEK",
+                name=f"Cyberleek Copy {idx}",
+                created_at_ts=t0 + idx,
+            )
+        )
+    matched_kw, _, _ = cat.match_candidate("CYBERLEEK", "Cyberleek", t0 + 5.0)
+    assert matched_kw is True
+
+    # 1) CYBERLEEK (142m < 14d unranked Same-Day Organic winner: $18,618 -> $54,108 = 2.91x)
+    #    MUST NOT be poisoned into `catalyst_echo=True` (`unranked_catalyst_not_ancient`)!
+    cyber_arm = TokenSnapshot(
+        mint="CyberleekOrgWinner",
+        symbol="CYBERLEEK",
+        name="Cyberleek",
+        mcap=16400.0,
+        liquidity=10800.0,
+        usd_price=0.0000164,
+        created_at_ts=t0 - 142 * 60.0,
+        launchpad="pump.fun",
+        holder_count=240,
+        top_holders_pct=24.0,
+        vol_5m=1900.0,
+        buy_vol_5m=1650.0,
+        sell_vol_5m=250.0,
+        num_organic_buyers_5m=11,
+        price_change_5m=54.0,
+        price_change_1h=62.0,
+    )
+    await watcher.enroll_candidate(cyber_arm, age_minutes=142.0, now_ts=t0 + 6.0)
+    assert watcher._ring["CyberleekOrgWinner"].catalyst_echo is False
+    assert watcher._ring["CyberleekOrgWinner"].armed_at_ts == t0 + 6.0
+
+    # 2) Brian (#886 fade: Catalyst OG #1, 14 buyers, $3,522 buy / $2,000 sell = 63.8% skew < 68%)
+    #    MUST suppress as `heavy_sell_distribution`!
+    brian_fade = TokenSnapshot(
+        mint="BrianCatalystFade",
+        symbol="Brian",
+        name="Anthropic Cat",
+        mcap=12400.0,
+        liquidity=8200.0,
+        usd_price=0.0000124,
+        created_at_ts=t0 - 90 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=310,
+        top_holders_pct=23.5,
+        vol_5m=5522.0,
+        buy_vol_5m=3522.0,
+        sell_vol_5m=2000.0,  # 63.8% skew (< 68% Catalyst/medium stampede floor!)
+        num_organic_buyers_5m=14,
+        price_change_5m=44.0,
+        price_change_1h=48.0,
+    )
+    await watcher.enroll_candidate(
+        brian_fade,
+        age_minutes=129600.0,
+        source_tag="catalyst:brian",
+        forced_keyword="brian",
+        forced_burst_count=5,
+        og_rank=1,
+        now_ts=t0 + 7.0,
+    )
+    assert watcher._ring["BrianCatalystFade"].armed_at_ts == 0.0
+
+    # 3) TOMPEARL (#817 fade: Organic arms cleanly, then decays to 70.7% skew w/ 11 buyers < 15 during hold)
+    #    MUST disarm & suppress as `heavy_sell_distribution` (< 72% armed skew floor)!
+    tompearl_arm = TokenSnapshot(
+        mint="TompearlDecayFade",
+        symbol="TOMPEARL",
+        name="Tompearl",
+        mcap=7800.0,
+        liquidity=5900.0,
+        usd_price=0.0000078,
+        created_at_ts=t0 - 5 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=165,
+        top_holders_pct=25.0,
+        vol_5m=1320.0,
+        buy_vol_5m=1100.0,
+        sell_vol_5m=220.0,
+        num_organic_buyers_5m=9,
+        price_change_5m=38.0,
+        price_change_1h=38.0,
+    )
+    await watcher.enroll_candidate(tompearl_arm, age_minutes=7200.0, now_ts=t0 + 8.0)
+    assert watcher._ring["TompearlDecayFade"].armed_at_ts == t0 + 8.0
+
+    # 4) Oranges (7.08x winner: Organic arms cleanly, holds at 73.2% skew w/ 17 buyers >= 15, above 70% floor!)
+    oranges_arm = TokenSnapshot(
+        mint="OrangesWinner",
+        symbol="Oranges",
+        name="Oranges",
+        mcap=9200.0,
+        liquidity=6800.0,
+        usd_price=0.0000092,
+        created_at_ts=t0 - 12 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=290,
+        top_holders_pct=22.0,
+        vol_5m=1600.0,
+        buy_vol_5m=1320.0,
+        sell_vol_5m=280.0,
+        num_organic_buyers_5m=14,
+        price_change_5m=42.0,
+        price_change_1h=45.0,
+    )
+    await watcher.enroll_candidate(oranges_arm, age_minutes=17280.0, now_ts=t0 + 9.0)
+    assert watcher._ring["OrangesWinner"].armed_at_ts == t0 + 9.0
+
+    # 5) KIMBTC (3.50x winner: arms at $17,128 <= $20k, expands to $26,700 <= $30k during 45s hold!)
+    kim_arm = TokenSnapshot(
+        mint="KimbtcBreakoutWinner",
+        symbol="KIMBTC",
+        name="Kim Bitcoin",
+        mcap=17128.0,
+        liquidity=11400.0,
+        usd_price=0.000017128,
+        created_at_ts=t0 - 9 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=410,
+        top_holders_pct=24.2,
+        vol_5m=2100.0,
+        buy_vol_5m=1820.0,
+        sell_vol_5m=280.0,
+        num_organic_buyers_5m=10,
+        price_change_5m=49.0,
+        price_change_1h=64.0,
+    )
+    await watcher.enroll_candidate(kim_arm, age_minutes=12960.0, now_ts=t0 + 10.0)
+    assert watcher._ring["KimbtcBreakoutWinner"].armed_at_ts == t0 + 10.0
+
+    cyber_confirm = replace(
+        cyber_arm, mcap=18618.0, usd_price=0.000018618, price_change_5m=68.0
+    )
+    tompearl_decay = replace(
+        tompearl_arm,
+        mcap=8100.0,
+        usd_price=0.0000081,
+        vol_5m=1640.0,
+        buy_vol_5m=1160.0,
+        sell_vol_5m=480.0,  # 70.7% skew (< 72% for 11 buyers!)
+        num_organic_buyers_5m=11,
+        price_change_5m=40.0,
+    )
+    oranges_confirm = replace(
+        oranges_arm,
+        mcap=10142.0,
+        usd_price=0.000010142,
+        vol_5m=2240.0,
+        buy_vol_5m=1640.0,
+        sell_vol_5m=600.0,  # 73.2% skew (>= 70% for 17 buyers!)
+        num_organic_buyers_5m=17,
+        price_change_5m=51.0,
+    )
+    kim_confirm = replace(
+        kim_arm,
+        mcap=26700.0,  # Above old $26k cap, within new $30k armed cap!
+        usd_price=0.0000267,
+        vol_5m=3400.0,
+        buy_vol_5m=2950.0,
+        sell_vol_5m=450.0,
+        num_organic_buyers_5m=14,
+        price_change_5m=92.0,
+    )
+
+    async def fake_by_mints(_m: list[str]) -> dict[str, TokenSnapshot]:
+        return {
+            "CyberleekOrgWinner": cyber_confirm,
+            "TompearlDecayFade": tompearl_decay,
+            "OrangesWinner": oranges_confirm,
+            "KimbtcBreakoutWinner": kim_confirm,
+        }
+
+    jup.get_by_mints = fake_by_mints  # type: ignore[method-assign]
+    fired = await watcher.poll_once(now_ts=t0 + 57.0)
+    assert fired == 3
+
+    disp_map = {m: (sc, is_cat) for m, sc, is_cat in dispatched}
+    assert set(disp_map.keys()) == {
+        "CyberleekOrgWinner",
+        "OrangesWinner",
+        "KimbtcBreakoutWinner",
+    }
+    assert disp_map["CyberleekOrgWinner"][1] is False  # Remained Organic for Paper Bot!
+
+    assert store._db is not None
+    async with store._db.execute(
+        "SELECT mint, score_version, dispatched, suppressed_reason FROM alert_call_log"
+    ) as cur:
+        log_map = {r[0]: (r[1], r[2], r[3]) for r in await cur.fetchall()}
+
+    assert log_map["BrianCatalystFade"] == ("v5.5", 0, "heavy_sell_distribution")
+    assert log_map["TompearlDecayFade"] == ("v5.5", 0, "heavy_sell_distribution")
+    assert log_map["CyberleekOrgWinner"] == ("v5.5", 1, "")
+    assert log_map["OrangesWinner"] == ("v5.5", 1, "")
+    assert log_map["KimbtcBreakoutWinner"] == ("v5.5", 1, "")
 
     await jup.close()
     await be.close()
