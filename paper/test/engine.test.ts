@@ -522,7 +522,8 @@ test('the position card reads like Hopper’s token card', () => {
   assert.match(text, /TP     \$2\.551 50%\nTP     \$4\.081 12%\nTP     \$7\.141 12%\nTP     \$12\.24 8%\nTP     \$20\.4 8%\n/);
   assert.match(text, /SL     \$0\.6 all\nPlay   Normal · 2\.5×–20×<\/pre>/);
   assert.match(text, /Radar auto-sell · DUMP\/CRASH sell this bag\nNormal: sold whole at 3 h unless 2× the call by then · SL −40% from the call · no trailing stops/);
-  assert.match(text, /<code>Mint111<\/code> · <a href="https:\/\/dexscreener\.com\/solana\/Mint111">Chart<\/a>/);
+  assert.match(text, /<code>Mint111<\/code> · <a href="https:\/\/gmgn\.ai\/sol\/token\/Mint111">GMGN<\/a>$/m);
+  assert.doesNotMatch(text, /dexscreener\.com|solscan\.io/);
   // Hopper's play chip names the play and switches to the other; a pending switch shows at once.
   assert.deepEqual(keyboard, [[{ text: 'Play: Normal', callback_data: 'pp:e1a2:3:cv' }, { text: '⟳ Refresh', callback_data: 'pk:e1a2:3' }], [{ text: '‹ Positions', callback_data: 'pl:e1a2' }]]);
   const pending = positionCard(cardOf(state, { pendingMode: 'conviction' }));

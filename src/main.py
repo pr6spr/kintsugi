@@ -129,7 +129,6 @@ async def run_scanner(cfg: ScannerConfig, dry_run: bool = False, duration_sec: f
     notifier = TelegramNotifier(
         cfg.telegram_bot_token,
         cfg.telegram_chat_id,
-        summary_chat_id=cfg.telegram_summary_chat_id,
         hopper_bot_username=cfg.hopper_bot_username,
         dry_run=dry_run,
         http_client=shared_http,
@@ -182,7 +181,7 @@ async def run_scanner(cfg: ScannerConfig, dry_run: bool = False, duration_sec: f
     )
 
     logger.info(
-        "Starting Kintsugi Revival Scanner | dry_run=%s | sniper=%s (mc<=$%.0f/$%.0f, score>=%.0f/%.0f, hold=%.0fs) | min_age=%.0fm | watch_ttl=%.0fh/%.0fh | lattice=%s | db=%s | birdeye=%s | health_port=%s",
+        "Starting Kintsugi Revival Scanner | dry_run=%s | sniper=%s (mc<=$%.0f/$%.0f, score>=%.0f/%.0f, hold=%.0fs) | min_age=%.0fm | watch_ttl=%.0fh/%.0fh | db=%s | birdeye=%s | health_port=%s",
         dry_run,
         cfg.sniper_mode,
         cfg.sniper_max_mcap_organic_usd,
@@ -193,7 +192,6 @@ async def run_scanner(cfg: ScannerConfig, dry_run: bool = False, duration_sec: f
         cfg.min_token_age_minutes,
         cfg.watch_ttl_seconds / 3600.0,
         cfg.watch_catalyst_ttl_seconds / 3600.0,
-        "enabled" if notifier.lattice_enabled else "disabled",
         cfg.db_path,
         "enabled" if birdeye.enabled else "waiting_for_key (auto-hotloads .env)",
         "off" if dry_run else cfg.health_port,

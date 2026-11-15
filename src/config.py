@@ -34,7 +34,6 @@ class ScannerConfig(BaseModel):
     alchemy_rpc_url: SecretStr = Field(default=SecretStr(""))
     telegram_bot_token: SecretStr = Field(default=SecretStr(""))
     telegram_chat_id: str = ""
-    telegram_summary_chat_id: str = ""
     hopper_bot_username: str = "iradei_bot"
 
     # Storage
@@ -184,10 +183,6 @@ class ScannerConfig(BaseModel):
         default_chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
         chat_id = revival_chat or default_chat
 
-        revival_summary = os.environ.get("REVIVAL_TELEGRAM_SUMMARY_CHAT_ID", "").strip()
-        default_summary = os.environ.get("TELEGRAM_SUMMARY_CHAT_ID", "").strip()
-        summary_chat_id = revival_summary or default_summary
-
         raw_hopper = os.environ.get("HOPPER_BOT_USERNAME")
         hopper_bot = (
             "iradei_bot"
@@ -215,7 +210,6 @@ class ScannerConfig(BaseModel):
             alchemy_rpc_url=SecretStr(os.environ.get("ALCHEMY_RPC_URL", "").strip()),
             telegram_bot_token=SecretStr(os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()),
             telegram_chat_id=chat_id,
-            telegram_summary_chat_id=summary_chat_id,
             hopper_bot_username=hopper_bot,
             db_path=resolved_db,
             min_token_age_minutes=_env_float("MIN_TOKEN_AGE_MINUTES", 90.0),
@@ -334,5 +328,5 @@ class ScannerConfig(BaseModel):
     def has_telegram(self) -> bool:
         return bool(
             self.telegram_bot_token.get_secret_value()
-            and (self.telegram_chat_id or self.telegram_summary_chat_id)
+            and self.telegram_chat_id
         )

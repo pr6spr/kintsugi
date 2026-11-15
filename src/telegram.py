@@ -42,24 +42,6 @@ def hopper_reply_markup(
     return {"inline_keyboard": [[{"text": "⚡ Open in Raijin", "url": url}]]}
 
 
-def build_lattice_brief(
-    wc: WatchedCandidate,
-    snap: TokenSnapshot,
-    score: RevivalScoreBreakdown,
-) -> str:
-    """
-    Exact 4-line Lattice channel brief contract (`name · tag`, `symbol`, `mint`, `score.1f`):
-      Stable Inu · CATALYST
-      SI
-      6zuDiAw3NviBwcLZfTztHJgtCmeNWfyFxYVoXtNYpump
-      89.5
-    """
-    raw_sym = (snap.symbol or wc.symbol or "UNKNOWN").strip()
-    raw_name = (snap.name or wc.name or raw_sym).strip()
-    tag = " · CATALYST" if wc.catalyst_echo else " · REVIVAL"
-    return f"{raw_name}{tag}\n{raw_sym}\n{wc.mint}\n{score.total_score:.1f}"
-
-
 def build_alert_html(
     wc: WatchedCandidate,
     snap: TokenSnapshot,
@@ -109,13 +91,7 @@ def build_alert_html(
         [
             "",
             f"<code>{mint}</code>",
-            (
-                f'<a href="https://dexscreener.com/solana/{mint}">DexScreener</a> | '
-                f'<a href="https://axiom.trade/t/{mint}">Axiom</a> | '
-                f'<a href="https://neo.bullx.io/terminal?chainId=1399811149&address={mint}">BullX</a> | '
-                f'<a href="https://photon-sol.tinyastro.io/en/lp/{mint}">Photon</a> | '
-                f'<a href="https://pump.fun/coin/{mint}">Pump</a>'
-            ),
+            f'<a href="https://gmgn.ai/sol/token/{mint}">GMGN</a>',
         ]
     )
     return "\n".join(lines)
@@ -126,22 +102,16 @@ class TelegramNotifier:
         self,
         bot_token: SecretStr,
         chat_id: str,
-        summary_chat_id: str = "",
         hopper_bot_username: str = "iradei_bot",
         dry_run: bool = False,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self._token = bot_token
         self._chat_id = chat_id.strip()
-        self._summary_chat_id = summary_chat_id.strip()
         self._hopper_bot = hopper_bot_username.strip().lstrip("@")
         self._dry_run = dry_run
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(timeout=10.0)
-
-    @property
-    def lattice_enabled(self) -> bool:
-        return bool(self._summary_chat_id)
 
     async def close(self) -> None:
         if self._owns_client:
@@ -200,7 +170,6 @@ class TelegramNotifier:
         score: RevivalScoreBreakdown,
     ) -> bool:
         msg_html = build_alert_html(wc, snap, score)
-        brief_txt = build_lattice_brief(wc, snap, score)
         markup = hopper_reply_markup(wc.mint, self._hopper_bot)
 
         if self._dry_run:
@@ -215,50 +184,24 @@ class TelegramNotifier:
             return True
 
         token_val = self._token.get_secret_value()
-        if not token_val or (not self._chat_id and not self._summary_chat_id):
+        if not token_val or not self._chat_id:
             logger.warning("Telegram credentials missing; logging alert locally only")
             logger.info("ALERT: %s (%s) MC=$%.0f Score=%.1f", snap.symbol, wc.mint, snap.mcap, score.total_score)
             return True
 
-        main_ok = False
-        if self._chat_id:
-            main_ok = await self._post_message(
-                chat_id=self._chat_id,
-                text=msg_html,
-                parse_mode="HTML",
-                reply_markup=markup,
-            )
-            if main_ok:
-                logger.info(
-                    "DISPATCHED ALERT: %s (%s) | MC=$%.0f | Score=%.1f",
-                    snap.symbol,
-                    wc.mint[:8],
-                    snap.mcap,
-                    score.total_score,
-                )
-
-        # Dispatch the 4-line Lattice brief + `⚡ Open in Raijin` button to Lattice summary channel
-        lattice_ok = False
-        if self._summary_chat_id and self._summary_chat_id != self._chat_id:
-            lattice_ok = await self._post_message(
-                chat_id=self._summary_chat_id,
-                text=brief_txt,
-                parse_mode=None,
-                reply_markup=markup,
-            )
-            if lattice_ok:
-                logger.info(
-                    "DISPATCHED LATTICE BRIEF: %s (%s) | Score=%.1f",
-                    snap.symbol,
-                    wc.mint[:8],
-                    score.total_score,
-                )
-        elif self._summary_chat_id and not self._chat_id:
-            lattice_ok = await self._post_message(
-                chat_id=self._summary_chat_id,
-                text=brief_txt,
-                parse_mode=None,
-                reply_markup=markup,
+        main_ok = await self._post_message(
+            chat_id=self._chat_id,
+            text=msg_html,
+            parse_mode="HTML",
+            reply_markup=markup,
+        )
+        if main_ok:
+            logger.info(
+                "DISPATCHED ALERT: %s (%s) | MC=$%.0f | Score=%.1f",
+                snap.symbol,
+                wc.mint[:8],
+                snap.mcap,
+                score.total_score,
             )
 
-        return main_ok or lattice_ok
+        return main_ok

@@ -361,7 +361,7 @@ export function positionCard(card: CardPanel): { text: string; keyboard: InlineK
       ['PnL', `${pnlUsd < 0 ? '▼' : '▲'} ${solValue(Math.abs(pnlUsd), solUsd)} (${pct(state.costUsd > 0 ? (pnlUsd / state.costUsd) * 100 : null)})`],
     ]));
   }
-  lines.push(`<code>${escapeHtml(card.mint)}</code> · <a href="https://dexscreener.com/solana/${encodeURIComponent(card.mint)}">Chart</a> · <a href="https://solscan.io/token/${encodeURIComponent(card.mint)}">Explorer</a>`);
+  lines.push(`<code>${escapeHtml(card.mint)}</code> · <a href="https://gmgn.ai/sol/token/${encodeURIComponent(card.mint)}">GMGN</a>`);
   const keyboard: InlineKeyboard = [];
   if (!state.closed) {
     // Hopper's play chip names the play the bag is on and switches it to the other, so a second tap changes nothing.

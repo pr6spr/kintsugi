@@ -8,11 +8,11 @@ import pytest
 
 from src.models import TokenSnapshot, WatchedCandidate
 from src.scoring.revival_score import compute_revival_score
-from src.telegram import TelegramNotifier, build_lattice_brief, hopper_reply_markup
+from src.telegram import TelegramNotifier, build_alert_html, hopper_reply_markup
 
 
 @pytest.mark.asyncio
-async def test_lattice_brief_format_and_dual_channel_hopper_button() -> None:
+async def test_venerable_single_channel_dispatch_and_gmgn_only_link() -> None:
     mint = "6zuDiAw3NviBwcLZfTztHJgtCmeNWfyFxYVoXtNYpump"
     wc = WatchedCandidate(
         mint=mint,
@@ -47,13 +47,10 @@ async def test_lattice_brief_format_and_dual_channel_hopper_button() -> None:
         catalyst_echo=True,
     )
 
-    brief = build_lattice_brief(wc, snap, score)
-    lines = brief.split("\n")
-    assert len(lines) == 4
-    assert lines[0] == "Stable Inu · CATALYST"
-    assert lines[1] == "SI"
-    assert lines[2] == mint
-    assert lines[3] == f"{score.total_score:.1f}"
+    alert_html = build_alert_html(wc, snap, score)
+    assert f'<a href="https://gmgn.ai/sol/token/{mint}">GMGN</a>' in alert_html
+    for removed_domain in ("dexscreener.com", "axiom.trade", "bullx.io", "photon-sol", "pump.fun"):
+        assert removed_domain not in alert_html
 
     markup = hopper_reply_markup(mint, "iradei_bot")
     assert markup == {
@@ -72,25 +69,19 @@ async def test_lattice_brief_format_and_dual_channel_hopper_button() -> None:
     notifier = TelegramNotifier(
         bot_token=SecretStr("dummy_bot_token"),
         chat_id="-1001111111",
-        summary_chat_id="-1002222222",
         hopper_bot_username="iradei_bot",
         http_client=client,
     )
 
     ok = await notifier.send_revival_alert(wc, snap, score)
     assert ok is True
-    assert len(sent_payloads) == 2
+    assert len(sent_payloads) == 1
 
-    # 1) Full HTML card to main alert chat + Hopper button (with Kintsugi header)
+    # Full HTML card to Venerable main alert chat + Hopper button (with GMGN-only token link)
     assert sent_payloads[0]["chat_id"] == "-1001111111"
     assert sent_payloads[0]["parse_mode"] == "HTML"
     assert "<b>🏺 KINTSUGI · [" in sent_payloads[0]["text"]
+    assert f'<a href="https://gmgn.ai/sol/token/{mint}">GMGN</a>' in sent_payloads[0]["text"]
     assert sent_payloads[0]["reply_markup"] == markup
-
-    # 2) Exact 4-line Lattice brief to Lattice summary channel + Hopper button
-    assert sent_payloads[1]["chat_id"] == "-1002222222"
-    assert "parse_mode" not in sent_payloads[1]
-    assert sent_payloads[1]["text"] == brief
-    assert sent_payloads[1]["reply_markup"] == markup
 
     await client.aclose()
