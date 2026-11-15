@@ -101,10 +101,11 @@ async def test_venerable_and_efcc_dual_channel_dispatch_and_gmgn_only_link() -> 
     assert f'<a href="https://gmgn.ai/sol/token/{mint}">GMGN</a>' in sent_payloads[0]["text"]
     assert sent_payloads[0]["reply_markup"] == markup
 
-    # 2) Concise brief HTML card (Header + Score/Type + CA + Hopper button) to EFCC group chat
+    # 2) Concise brief HTML card (Header + Score/Type + CA, no inline_keyboard so linked
+    #    channel posts auto-forward into EFCC discussion group and trigger Rickbot & TokenScan)
     assert sent_payloads[1]["chat_id"] == "-1002222222"
     assert sent_payloads[1]["parse_mode"] == "HTML"
     assert sent_payloads[1]["text"] == brief_html
-    assert sent_payloads[1]["reply_markup"] == markup
+    assert "reply_markup" not in sent_payloads[1]
 
     await client.aclose()

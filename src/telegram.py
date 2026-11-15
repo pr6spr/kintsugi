@@ -234,11 +234,14 @@ class TelegramNotifier:
         summary_ok = False
         if self._summary_chat_id and self._summary_chat_id != self._chat_id:
             brief_html = build_summary_brief_html(wc, snap, score)
+            # Omit inline_keyboard on summary channel posts so Telegram's native
+            # linked-channel -> discussion-group bridge auto-forwards every post
+            # into the group as a non-bot message (triggering Rickbot & TokenScan).
             summary_ok = await self._post_message(
                 chat_id=self._summary_chat_id,
                 text=brief_html,
                 parse_mode="HTML",
-                reply_markup=markup,
+                reply_markup=None,
             )
 
         if main_ok or summary_ok:
