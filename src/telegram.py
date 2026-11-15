@@ -4,6 +4,7 @@ import asyncio
 import html
 import logging
 from typing import Any
+from urllib.parse import urlparse
 import httpx
 from pydantic import SecretStr
 
@@ -25,21 +26,35 @@ def format_duration_minutes(minutes: float) -> str:
     return f"{int(round(minutes))}m"
 
 
-def hopper_deep_link(mint: str, bot_username: str = "iradei_bot") -> str | None:
+def hopper_deep_link(
+    mint: str,
+    bot_username: str = "iradei_bot",
+    prefix: str = "sc_",
+) -> str | None:
     clean = (bot_username or "").strip().lstrip("@")
     addr = (mint or "").strip()
     if not clean or not addr:
         return None
-    return f"https://t.me/{clean}?start=sc_{addr}"
+    payload = f"{prefix}{addr}"
+    if len(payload) > 64:
+        return None
+    return f"https://t.me/{clean}?start={payload}"
 
 
 def hopper_reply_markup(
     mint: str, bot_username: str = "iradei_bot"
 ) -> dict[str, Any] | None:
-    url = hopper_deep_link(mint, bot_username)
-    if url is None:
+    open_url = hopper_deep_link(mint, bot_username, prefix="sc_")
+    if open_url is None:
         return None
-    return {"inline_keyboard": [[{"text": "⚡ Open in Raijin", "url": url}]]}
+    row: list[dict[str, str]] = [{"text": "⚡ Open in Raijin", "url": open_url}]
+    usd50_url = hopper_deep_link(mint, bot_username, prefix="scb_50_")
+    if usd50_url is not None:
+        row.append({"text": "⚡ $50", "url": usd50_url})
+    pct1_url = hopper_deep_link(mint, bot_username, prefix="scp_1_")
+    if pct1_url is not None:
+        row.append({"text": "⚡ 1%", "url": pct1_url})
+    return {"inline_keyboard": [row]}
 
 
 def build_alert_html(
@@ -131,6 +146,8 @@ class TelegramNotifier:
         chat_id: str,
         summary_chat_id: str = "",
         hopper_bot_username: str = "iradei_bot",
+        prewarm_url: str = "",
+        prewarm_token: SecretStr | None = None,
         dry_run: bool = False,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
@@ -138,9 +155,43 @@ class TelegramNotifier:
         self._chat_id = chat_id.strip()
         self._summary_chat_id = summary_chat_id.strip()
         self._hopper_bot = hopper_bot_username.strip().lstrip("@")
+        self._prewarm_url = self._validated_loopback_url(prewarm_url)
+        self._prewarm_token = prewarm_token or SecretStr("")
         self._dry_run = dry_run
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(timeout=10.0)
+
+    @staticmethod
+    def _validated_loopback_url(raw: str) -> str:
+        clean = (raw or "").strip()
+        if not clean:
+            return ""
+        try:
+            parsed = urlparse(clean)
+        except Exception:
+            return ""
+        if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+            logger.warning("Ignoring non-loopback Raijin prewarm URL")
+            return ""
+        return clean
+
+    async def _prewarm_raijin(self, mint: str) -> None:
+        if not self._prewarm_url or self._dry_run:
+            return
+        headers = {"content-type": "application/json"}
+        secret = self._prewarm_token.get_secret_value().strip()
+        if secret:
+            headers["authorization"] = f"Bearer {secret}"
+        try:
+            await self._client.post(
+                self._prewarm_url,
+                json={"chain": "solana", "mint": mint},
+                headers=headers,
+                timeout=1.5,
+            )
+        except Exception:
+            # Never block or fail scanner alerts when Raijin is restarting or offline.
+            return
 
     @property
     def summary_enabled(self) -> bool:
@@ -222,6 +273,10 @@ class TelegramNotifier:
             logger.info("ALERT: %s (%s) MC=$%.0f Score=%.1f", snap.symbol, wc.mint, snap.mcap, score.total_score)
             return True
 
+        prewarm_task: asyncio.Task[None] | None = None
+        if self._prewarm_url:
+            prewarm_task = asyncio.create_task(self._prewarm_raijin(wc.mint))
+
         main_ok = False
         if self._chat_id:
             main_ok = await self._post_message(
@@ -243,6 +298,9 @@ class TelegramNotifier:
                 parse_mode="HTML",
                 reply_markup=None,
             )
+
+        if prewarm_task is not None:
+            await prewarm_task
 
         if main_ok or summary_ok:
             logger.info(

@@ -36,6 +36,8 @@ class ScannerConfig(BaseModel):
     telegram_chat_id: str = ""
     telegram_summary_chat_id: str = ""
     hopper_bot_username: str = "iradei_bot"
+    raijin_prewarm_url: str = "http://127.0.0.1:43119/v1/prewarm"
+    raijin_prewarm_token: SecretStr = Field(default=SecretStr(""))
 
     # Storage
     db_path: Path = Path("data/kintsugi.sqlite")
@@ -152,6 +154,10 @@ class ScannerConfig(BaseModel):
     sniper_armed_max_mcap_usd: float = 30000.0
     sniper_min_alert_score: float = 64.0
     sniper_min_catalyst_alert_score: float = 72.0
+    sniper_max_alert_score: float = 80.9
+    sniper_max_catalyst_alert_score: float = 80.9
+    sniper_tape_buyer_poll_cooldown_sec: float = 20.0
+    sniper_tape_buyer_min_buy_vol_usd: float = 600.0
 
     # Rate limits & Birdeye Lite CU governor (2.40M / 30d < 2.50M cap)
     jupiter_max_rps: float = 7.0
@@ -312,6 +318,14 @@ class ScannerConfig(BaseModel):
             sniper_armed_max_mcap_usd=_env_float("SNIPER_ARMED_MAX_MCAP_USD", 30000.0),
             sniper_min_alert_score=_env_float("SNIPER_MIN_ALERT_SCORE", 64.0),
             sniper_min_catalyst_alert_score=_env_float("SNIPER_MIN_CATALYST_ALERT_SCORE", 72.0),
+            sniper_max_alert_score=_env_float("SNIPER_MAX_ALERT_SCORE", 80.9),
+            sniper_max_catalyst_alert_score=_env_float("SNIPER_MAX_CATALYST_ALERT_SCORE", 80.9),
+            sniper_tape_buyer_poll_cooldown_sec=_env_float(
+                "SNIPER_TAPE_BUYER_POLL_COOLDOWN_SEC", 20.0
+            ),
+            sniper_tape_buyer_min_buy_vol_usd=_env_float(
+                "SNIPER_TAPE_BUYER_MIN_BUY_VOL_USD", 600.0
+            ),
             birdeye_daily_cu_budget=_env_int("BIRDEYE_DAILY_CU_BUDGET", 80000),
             birdeye_screener_daily_cu=_env_int("BIRDEYE_SCREENER_DAILY_CU", 48000),
             birdeye_turbo_daily_cu=_env_int("BIRDEYE_TURBO_DAILY_CU", 4000),
@@ -324,6 +338,12 @@ class ScannerConfig(BaseModel):
                 _env_int("KINTSUGI_HEALTH_PORT", 8795)
                 if os.environ.get("KINTSUGI_HEALTH_PORT") is not None
                 else _env_int("CATALYST_HEALTH_PORT", 8795)
+            ),
+            raijin_prewarm_url=os.environ.get(
+                "RAIJIN_PREWARM_URL", "http://127.0.0.1:43119/v1/prewarm"
+            ).strip(),
+            raijin_prewarm_token=SecretStr(
+                os.environ.get("RAIJIN_PREWARM_TOKEN", "").strip()
             ),
         )
 

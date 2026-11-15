@@ -1077,7 +1077,8 @@ class RevivalWatcher:
             max(snap.num_organic_buyers_5m, wc.tape_unique_buyers) < desired_buyers
             and (snap.num_traders_5m >= desired_buyers or snap.num_buys_5m >= desired_buyers)
         ):
-            # CU guard: if already shadow-logged, do not repeatedly burn 10-CU swap polls on sub-Sniper volume
+            # CU guard: in Sniper mode, skip 10-CU swap-tape polls on sub-$600 pokes and
+            # throttle Case B buyer-count re-polls to 20s (~15-20% daily txs CU savings).
             already_shadow = (
                 self._cfg.sniper_mode
                 and now_ts < self._shadow_logged_until.get(wc.mint, 0.0)
@@ -1093,11 +1094,23 @@ class RevivalWatcher:
                 and snap.buy_skew_5m >= self._cfg.sniper_zero_sell_min_skew
                 and net_buy_5m >= self._cfg.sniper_zero_sell_min_net_inflow_organic_usd
             )
-            should_poll_tape = not already_shadow or snap.buy_vol_5m >= req_sniper_buy or stair_ok
+            if not self._cfg.sniper_mode:
+                should_poll_tape = True
+                tape_poll_cooldown = 12.0
+            else:
+                should_poll_tape = (
+                    (
+                        not already_shadow
+                        and snap.buy_vol_5m >= self._cfg.sniper_tape_buyer_min_buy_vol_usd
+                    )
+                    or snap.buy_vol_5m >= req_sniper_buy
+                    or stair_ok
+                )
+                tape_poll_cooldown = self._cfg.sniper_tape_buyer_poll_cooldown_sec
 
             if not await self._birdeye.can_fetch_txs():
                 wallet_tape_unavailable = True
-            elif should_poll_tape and (now_ts - wc.last_tape_check_ts) >= 12.0:
+            elif should_poll_tape and (now_ts - wc.last_tape_check_ts) >= tape_poll_cooldown:
                 recent_buyers, ok = await self.count_recent_unique_buyers(
                     snap, now_ts, window_seconds=300.0
                 )
@@ -1239,6 +1252,20 @@ class RevivalWatcher:
                 return False
 
         if self._cfg.sniper_mode:
+            max_req_score = (
+                self._cfg.sniper_max_catalyst_alert_score
+                if wc.catalyst_echo
+                else self._cfg.sniper_max_alert_score
+            )
+            if max_req_score > 0.0 and breakdown.total_score > max_req_score:
+                wc.armed_at_ts = 0.0
+                wc.armed_mcap = 0.0
+                wc.armed_peak_mcap = 0.0
+                await self._record_shadow_suppression(
+                    wc, snap, breakdown, effective_buyers, now_ts, "score_above_sniper_max"
+                )
+                return False
+
             tape_reject = await self.verify_pre_fire_tape(
                 snap, now_ts, armed_mcap=wc.armed_mcap
             )
@@ -1285,7 +1312,7 @@ class RevivalWatcher:
             breakdown=breakdown,
             effective_buyers_5m=effective_buyers,
             now_ts=now_ts,
-            score_version="v5.5" if self._cfg.sniper_mode else "v2",
+            score_version="v5.6" if self._cfg.sniper_mode else "v2",
             dispatched=True,
             suppressed_reason="",
         )
@@ -1524,6 +1551,14 @@ class RevivalWatcher:
         if breakdown.total_score < min_req_score:
             return "score_below_sniper_min"
 
+        max_req_score = (
+            self._cfg.sniper_max_catalyst_alert_score
+            if wc.catalyst_echo
+            else self._cfg.sniper_max_alert_score
+        )
+        if not is_armed_window and max_req_score > 0.0 and breakdown.total_score > max_req_score:
+            return "score_above_sniper_max"
+
         return None
 
     async def _record_shadow_suppression(
@@ -1549,7 +1584,7 @@ class RevivalWatcher:
             breakdown=breakdown,
             effective_buyers_5m=effective_buyers,
             now_ts=now_ts,
-            score_version="v5.5",
+            score_version="v5.6",
             dispatched=False,
             suppressed_reason=reason,
         )

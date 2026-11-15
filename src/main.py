@@ -131,6 +131,8 @@ async def run_scanner(cfg: ScannerConfig, dry_run: bool = False, duration_sec: f
         cfg.telegram_chat_id,
         summary_chat_id=cfg.telegram_summary_chat_id,
         hopper_bot_username=cfg.hopper_bot_username,
+        prewarm_url=cfg.raijin_prewarm_url,
+        prewarm_token=cfg.raijin_prewarm_token,
         dry_run=dry_run,
         http_client=shared_http,
     )
