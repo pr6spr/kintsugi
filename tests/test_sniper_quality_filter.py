@@ -2447,3 +2447,208 @@ async def test_v5_6_max_score_cap_and_txs_cu_trim(tmp_path: Path) -> None:
     await be.close()
     await rpc.close()
     await store.close()
+
+
+@pytest.mark.asyncio
+async def test_huang_dormant_trough_reanchor_and_midnight_blowoff_cooldown(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+
+    cfg = ScannerConfig(
+        db_path=tmp_path / "huang_midnight.sqlite",
+        sniper_mode=True,
+        sniper_confirm_hold_seconds=45.0,
+        avoid_meteora=False,
+    )
+    store = StateStore(cfg.db_path)
+    await store.open()
+
+    gate = AsyncRateGate(4, 20.0)
+    jup = JupiterClient(SecretStr(""), gate)
+    gov = BirdeyeCuGovernor(store)
+    be = BirdeyeClient(SecretStr("test-be-key"), gate, gov)
+    rpc = SolanaRpcFallback(SecretStr(""), gate)
+    cat = CatalystDetector(cfg, store)
+
+    dispatched: list[str] = []
+    t0 = 1_802_000_000.0
+
+    async def on_alert(
+        wc: WatchedCandidate, _s: TokenSnapshot, _bd: RevivalScoreBreakdown
+    ) -> bool:
+        dispatched.append(wc.mint)
+        return True
+
+    async def fake_swaps(
+        mint: str, limit: int = 30, offset: int = 0
+    ) -> tuple[list[SwapEvent], bool]:
+        return [
+            SwapEvent(f"b{i}", t0 + 1.0 + i, 140.0, "buy", f"W{i}", 0.0000088)
+            for i in range(8)
+        ], True
+
+    be.get_recent_swaps = fake_swaps  # type: ignore[method-assign]
+    watcher = RevivalWatcher(cfg, store, jup, be, rpc, cat, on_alert=on_alert)
+
+    # 1) Huang (#1100 -> #1211): enrolled at $20,503 (above sniper cap), retraces to ~$5,550 during
+    #    quiet dormancy (even with $12 dust vol_5m), then wakes +59.4% to $8,846 (Score 79.2).
+    huang_initial = TokenSnapshot(
+        mint="HuangDormantRevival",
+        symbol="Huang",
+        name="Daddy Huang",
+        mcap=20503.0,
+        liquidity=4960.0,
+        usd_price=0.0000205,
+        created_at_ts=t0 - 8 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=254,
+        top_holders_pct=25.0,
+        vol_5m=30.0,
+        buy_vol_5m=30.0,
+        vol_1h=30.0,
+        vol_24h=30.0,
+    )
+    await watcher.enroll_candidate(huang_initial, age_minutes=11520.0, now_ts=t0)
+    assert watcher._ring["HuangDormantRevival"].entry_mcap == 20503.0
+
+    # Quiet consolidation poll at $5,550 with $12 dust volume (< $50): entry_mcap MUST ratchet down!
+    huang_quiet_trough = replace(
+        huang_initial,
+        mcap=5550.0,
+        usd_price=0.00000555,
+        liquidity=2100.0,
+        vol_5m=12.0,
+        buy_vol_5m=6.0,
+        sell_vol_5m=6.0,
+        vol_1h=180.0,
+    )
+
+    # Active dump token ($15,000 -> $9,200 on heavy $2,800 sell volume): MUST NOT ratchet entry_mcap!
+    active_dump_init = TokenSnapshot(
+        mint="ActiveDeadCatDump",
+        symbol="DEADCAT",
+        name="Dead Cat",
+        mcap=15000.0,
+        liquidity=6000.0,
+        usd_price=0.000015,
+        created_at_ts=t0 - 5 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=120,
+        top_holders_pct=24.0,
+        vol_5m=20.0,
+        buy_vol_5m=20.0,
+        vol_1h=20.0,
+        vol_24h=20.0,
+    )
+    await watcher.enroll_candidate(active_dump_init, age_minutes=7200.0, now_ts=t0 + 1.0)
+
+    active_dump_bounce = replace(
+        active_dump_init,
+        mcap=9200.0,  # < 15000 * 0.92 (13,800) -> underwater_dead_cat!
+        usd_price=0.0000092,
+        vol_5m=1400.0,
+        buy_vol_5m=1150.0,
+        sell_vol_5m=250.0,
+        vol_1h=4200.0,  # prior 55m had $2,800 dump volume!
+        num_organic_buyers_5m=8,
+        price_change_5m=28.0,
+        price_change_1h=10.0,
+    )
+
+    async def fake_mints_quiet(_m: list[str]) -> dict[str, TokenSnapshot]:
+        return {
+            "HuangDormantRevival": huang_quiet_trough,
+            "ActiveDeadCatDump": active_dump_bounce,
+        }
+
+    jup.get_by_mints = fake_mints_quiet  # type: ignore[method-assign]
+    await watcher.poll_once(now_ts=t0 + 60.0)
+    assert watcher._ring["HuangDormantRevival"].entry_mcap == 5550.0
+    assert watcher._ring["ActiveDeadCatDump"].entry_mcap == 15000.0
+    assert watcher._ring["ActiveDeadCatDump"].armed_at_ts == 0.0  # Blocked as underwater_dead_cat!
+
+    # Now Huang wakes up +59.4% to $8,846 (Score ~79.2) -> arms & fires cleanly after 45s hold!
+    huang_wakeup = replace(
+        huang_initial,
+        mcap=8846.0,
+        usd_price=0.000008846,
+        liquidity=3400.0,
+        holder_count=139,
+        top_holders_pct=24.3,
+        vol_5m=1625.0,
+        buy_vol_5m=1231.0,
+        sell_vol_5m=394.0,
+        vol_1h=1625.0,
+        num_organic_buyers_5m=13,
+        price_change_5m=59.4,
+        price_change_1h=57.8,
+    )
+
+    async def fake_mints_wakeup(_m: list[str]) -> dict[str, TokenSnapshot]:
+        return {"HuangDormantRevival": huang_wakeup}
+
+    jup.get_by_mints = fake_mints_wakeup  # type: ignore[method-assign]
+    await watcher.poll_once(now_ts=t0 + 120.0)
+    assert watcher._ring["HuangDormantRevival"].armed_at_ts == t0 + 120.0
+
+    await watcher.poll_once(now_ts=t0 + 168.0)
+    assert dispatched == ["HuangDormantRevival"]
+
+    # 2) MIDNIGHT (#1160 -> #1162): hits score 86.6 (> 80.9) at t0+200s -> rejected with 30m cooldown!
+    #    94s later (t0+294s), cooling to score ~78 on the backside of the SAME blowoff MUST stay blocked!
+    midnight_blowoff = TokenSnapshot(
+        mint="MidnightBacksideMint",
+        symbol="MIDNIGHT",
+        name="Midnight City",
+        mcap=6597.0,
+        liquidity=4500.0,
+        usd_price=0.000006597,
+        created_at_ts=t0 - 8 * 3600.0,
+        launchpad="pump.fun",
+        holder_count=116,
+        top_holders_pct=26.3,
+        vol_5m=1357.0,
+        buy_vol_5m=1126.0,
+        sell_vol_5m=231.0,
+        vol_1h=1357.0,
+        vol_24h=1357.0,
+        num_organic_buyers_5m=10,
+        price_change_5m=104.6,
+        price_change_1h=98.9,
+    )
+    await watcher.enroll_candidate(
+        midnight_blowoff, age_minutes=480.0, is_proactive_dormant=True, now_ts=t0 + 190.0
+    )
+    watcher._ring["MidnightBacksideMint"].silence_verified = True
+    watcher._ring["MidnightBacksideMint"].silence_minutes = 55.0
+    await watcher.enroll_candidate(midnight_blowoff, age_minutes=480.0, now_ts=t0 + 200.0)
+    assert watcher._ring["MidnightBacksideMint"].armed_at_ts == 0.0
+    assert store.is_rejected("MidnightBacksideMint", t0 + 200.0) is True
+
+    midnight_backside_94s = replace(
+        midnight_blowoff,
+        mcap=6374.0,
+        usd_price=0.000006374,
+        vol_5m=1399.0,
+        buy_vol_5m=1127.0,
+        sell_vol_5m=272.0,
+        price_change_5m=46.4,
+        price_change_1h=92.2,
+    )
+
+    async def fake_mints_midnight(_m: list[str]) -> dict[str, TokenSnapshot]:
+        return {"MidnightBacksideMint": midnight_backside_94s}
+
+    jup.get_by_mints = fake_mints_midnight  # type: ignore[method-assign]
+    await watcher.poll_once(now_ts=t0 + 294.0)  # +94s (< 30m cooldown) -> blocked!
+    assert watcher._ring["MidnightBacksideMint"].armed_at_ts == 0.0
+
+    # After 30m+1s (t0 + 2001s), if a genuine second revival occurs, the cooldown has expired cleanly:
+    await watcher.poll_once(now_ts=t0 + 2005.0)
+    assert watcher._ring["MidnightBacksideMint"].armed_at_ts == t0 + 2005.0
+
+    await jup.close()
+    await be.close()
+    await rpc.close()
+    await store.close()

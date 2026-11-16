@@ -472,7 +472,21 @@ function advance(row: PositionRow, until: number, now: number): { from: Mode; to
     delete row.state.pendingSwitch;
   }
 
-  if (!state.closed && sample && sample.priceUsd > 0 && sample.at > state.lastSpotAt && sample.at > row.openedAt) {
+  const isStaleCurveMigrationQuote =
+    sample !== undefined &&
+    sample.liquidityUsd === null &&
+    sample.at - row.openedAt <= 60_000 &&
+    sample.priceUsd <= state.lastSpot * 0.65 &&
+    (sample.priceChange5m === null || sample.priceChange5m > -20);
+
+  if (
+    !state.closed &&
+    sample &&
+    !isStaleCurveMigrationQuote &&
+    sample.priceUsd > 0 &&
+    sample.at > state.lastSpotAt &&
+    sample.at > row.openedAt
+  ) {
     applySample(sample, until);
   }
   if (!state.closed) sales.push(...assessUntil(state, until, now, sample));

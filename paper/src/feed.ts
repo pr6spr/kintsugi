@@ -377,10 +377,17 @@ export async function dexSamples(mints: string[], at = Date.now(), jupiterApiKey
     }
   }
 
-  const missing = unique.filter(mint => !out.has(mint));
-  if (missing.length > 0 && jupiterApiKey) {
-    for (let i = 0; i < missing.length; i += 50) {
-      const batch = missing.slice(i, i + 50);
+  // Ungraduated/migrating curves on DexScreener (`liquidityUsd === null`, e.g. Holden right before PumpSwap
+  // migration) and sub-$1k dust side pools can serve stale pre-breakout curve quotes. Whenever `jupiterApiKey`
+  // is available, refresh those mints via Jupiter `/tokens/v2/search` so Paper uses real-time curve/graduation pricing.
+  const needsJupiter = unique.filter(mint => {
+    const sample = out.get(mint);
+    return !sample || sample.liquidityUsd === null || sample.liquidityUsd < 1_000;
+  });
+  if (needsJupiter.length > 0 && jupiterApiKey) {
+    const jupiterResolved = new Set<string>();
+    for (let i = 0; i < needsJupiter.length; i += 50) {
+      const batch = needsJupiter.slice(i, i + 50);
       try {
         const response = await fetch(`${JUP_SEARCH}?query=${encodeURIComponent(batch.join(','))}`, {
           headers: { accept: 'application/json', 'x-api-key': jupiterApiKey },
@@ -391,8 +398,17 @@ export async function dexSamples(mints: string[], at = Date.now(), jupiterApiKey
         for (const item of Array.isArray(items) ? items : []) {
           const mint = item.id;
           const price = positive(item.usdPrice);
-          if (!mint || price === null || out.has(mint)) continue;
+          if (!mint || price === null) continue;
+          jupiterResolved.add(mint);
+          const existing = out.get(mint);
           const liq = positive(item.liquidity);
+          if (
+            existing &&
+            existing.liquidityUsd !== null &&
+            (liq === null || liq <= existing.liquidityUsd)
+          ) {
+            continue;
+          }
           const s5 = item.stats5m;
           const s1 = item.stats1h;
           const vol5m = s5 && (s5.buyVolume !== undefined || s5.sellVolume !== undefined)
@@ -403,22 +419,33 @@ export async function dexSamples(mints: string[], at = Date.now(), jupiterApiKey
             : null;
           const graduated = Boolean(item.graduatedPool);
           const ungraduatedCurve = !graduated && (liq === null || liq < price * 1_000_000_000 * 0.55);
+          const dexId = graduated
+            ? 'pumpswap'
+            : existing?.dexId ?? (ungraduatedCurve || mint.endsWith('pump') ? 'pumpfun' : null);
           out.set(mint, {
             at,
             priceUsd: price,
             liquidityUsd: liq,
-            vol5mUsd: vol5m !== null && Number.isFinite(vol5m) ? vol5m : null,
-            vol1hUsd: vol1h !== null && Number.isFinite(vol1h) ? vol1h : null,
-            buys5m: finite(s5?.numBuys),
-            sells5m: finite(s5?.numSells),
-            priceChange5m: finite(s5?.priceChange),
-            pairAddress: item.graduatedPool ?? null,
-            constantProduct: true,
-            dexId: graduated ? 'pumpswap' : ungraduatedCurve || mint.endsWith('pump') ? 'pumpfun' : null,
+            vol5mUsd: vol5m !== null && Number.isFinite(vol5m) ? vol5m : (existing?.vol5mUsd ?? null),
+            vol1hUsd: vol1h !== null && Number.isFinite(vol1h) ? vol1h : (existing?.vol1hUsd ?? null),
+            buys5m: finite(s5?.numBuys) ?? existing?.buys5m ?? null,
+            sells5m: finite(s5?.numSells) ?? existing?.sells5m ?? null,
+            priceChange5m: finite(s5?.priceChange) ?? existing?.priceChange5m ?? null,
+            pairAddress: item.graduatedPool ?? existing?.pairAddress ?? null,
+            constantProduct: graduated ? true : (existing ? existing.constantProduct : true),
+            dexId,
           });
         }
       } catch {
         /* next tick retries */
+      }
+    }
+    // If Jupiter temporarily timed out or omitted a mint mid-graduation, do not emit an unverified
+    // `liquidityUsd === null` DexScreener curve cache on this 5s tick; let the next tick retry cleanly.
+    for (const mint of needsJupiter) {
+      const sample = out.get(mint);
+      if (sample && sample.liquidityUsd === null && !jupiterResolved.has(mint)) {
+        out.delete(mint);
       }
     }
   }

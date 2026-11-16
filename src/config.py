@@ -156,6 +156,7 @@ class ScannerConfig(BaseModel):
     sniper_min_catalyst_alert_score: float = 72.0
     sniper_max_alert_score: float = 80.9
     sniper_max_catalyst_alert_score: float = 80.9
+    sniper_max_score_cooldown_sec: float = 1800.0
     sniper_tape_buyer_poll_cooldown_sec: float = 20.0
     sniper_tape_buyer_min_buy_vol_usd: float = 600.0
 
@@ -320,6 +321,7 @@ class ScannerConfig(BaseModel):
             sniper_min_catalyst_alert_score=_env_float("SNIPER_MIN_CATALYST_ALERT_SCORE", 72.0),
             sniper_max_alert_score=_env_float("SNIPER_MAX_ALERT_SCORE", 80.9),
             sniper_max_catalyst_alert_score=_env_float("SNIPER_MAX_CATALYST_ALERT_SCORE", 80.9),
+            sniper_max_score_cooldown_sec=_env_float("SNIPER_MAX_SCORE_COOLDOWN_SEC", 1800.0),
             sniper_tape_buyer_poll_cooldown_sec=_env_float(
                 "SNIPER_TAPE_BUYER_POLL_COOLDOWN_SEC", 20.0
             ),

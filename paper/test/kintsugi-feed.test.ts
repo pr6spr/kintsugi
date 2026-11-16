@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { markValue, onAssess, onPrint, openPosition, RULES } from '../src/engine.js';
-import { estimateVenue, incrementalFlow, isConstantProduct, isMeteoraDex, isSweetSpotCall, KintsugiReader, type SweetSpotRule } from '../src/feed.js';
+import { dexSamples, estimateVenue, incrementalFlow, isConstantProduct, isMeteoraDex, isSweetSpotCall, KintsugiReader, type SweetSpotRule } from '../src/feed.js';
 import { laneOf } from '../src/lane.js';
 import { boughtText } from '../src/screens.js';
 import { openSize, sizeCall, type SizingRule } from '../src/sizing.js';
@@ -235,5 +235,87 @@ test('isMeteoraDex identifies Meteora DBC/DAMM/DLMM pool dexIds while preserving
   }
   for (const id of ['pumpfun', 'pumpswap', 'raydium', 'launchlab', 'raydium-launchlab', 'letsbonk', null, undefined, '']) {
     assert.equal(isMeteoraDex(id), false, `${String(id)} must NOT be flagged as Meteora`);
+  }
+});
+
+test('dexSamples refreshes liquidityUsd===null bonding-curve quotes via Jupiter and drops unverified stale curve caches on Jupiter timeout (Holden graduation bug)', async () => {
+  const holdenMint = '9M6mXY89WSMj9g68rTirN2FiCqM9RfbCFeJpGxzLpump';
+  const gtaviMint = '3fsDbE55AJJZSdjHmujYWV7VRTJR55EPRN1ebeqspump';
+  const origFetch = globalThis.fetch;
+  let jupShouldFail = false;
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.includes('api.dexscreener.com')) {
+      // Holden has a stale pre-graduation pumpfun curve quote ($0.0000108, liquidity undefined)
+      // while GTAVI has a live PumpSwap AMM pool ($0.000048, $22k liquidity):
+      return new Response(
+        JSON.stringify([
+          {
+            baseToken: { address: holdenMint },
+            priceUsd: '0.0000108',
+            dexId: 'pumpfun',
+            pairAddress: 'CurvePairHolden',
+            volume: { m5: 3800, h1: 5200 },
+            txns: { m5: { buys: 22, sells: 6 } },
+            priceChange: { m5: 193.6 },
+          },
+          {
+            baseToken: { address: gtaviMint },
+            priceUsd: '0.000048',
+            liquidity: { usd: 22_400 },
+            dexId: 'pumpswap',
+            pairAddress: 'PumpSwapGtavi',
+            volume: { m5: 14_000, h1: 35_000 },
+            txns: { m5: { buys: 40, sells: 18 } },
+            priceChange: { m5: 120 },
+          },
+        ]),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    if (url.includes('api.jup.ag/tokens/v2/search')) {
+      assert.ok(url.includes(holdenMint), 'Holden (liquidityUsd===null) must be queried on Jupiter');
+      assert.ok(!url.includes(gtaviMint), 'GTAVI ($22.4k AMM liquidity) does NOT need Jupiter fallback');
+      if (jupShouldFail) {
+        return new Response('upstream timeout', { status: 503 });
+      }
+      return new Response(
+        JSON.stringify([
+          {
+            id: holdenMint,
+            usdPrice: 0.0000692,
+            liquidity: 10_815,
+            graduatedPool: '4KGkH5uLN1JGfF77vJ2XLn9u8uEyug8gyRWmmQwCMiT5',
+            stats5m: { buyVolume: 18_500, sellVolume: 4_200, numBuys: 64, numSells: 19, priceChange: 250 },
+          },
+        ]),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    throw new Error(`unexpected URL: ${url}`);
+  }) as typeof fetch;
+
+  try {
+    // 1) Normal tick: Holden's stale 1.08e-5 DexScreener curve price is replaced by Jupiter's live 6.92e-5 PumpSwap price!
+    const samples = await dexSamples([holdenMint, gtaviMint], 1_794_796_475_865, 'dummy-jup-key');
+    const holden = samples.get(holdenMint);
+    assert.ok(holden, 'Holden sample present');
+    assert.equal(holden.priceUsd, 0.0000692);
+    assert.equal(holden.liquidityUsd, 10_815);
+    assert.equal(holden.dexId, 'pumpswap');
+
+    const gtavi = samples.get(gtaviMint);
+    assert.ok(gtavi);
+    assert.equal(gtavi.priceUsd, 0.000048);
+    assert.equal(gtavi.liquidityUsd, 22_400);
+
+    // 2) Degraded Jupiter tick mid-graduation: stale `liquidityUsd===null` DexScreener row is dropped (never triggers -40% SL!)
+    jupShouldFail = true;
+    const degraded = await dexSamples([holdenMint, gtaviMint], 1_794_796_480_865, 'dummy-jup-key');
+    assert.equal(degraded.has(holdenMint), false, 'Unverified liquidityUsd===null curve row must be omitted when Jupiter fails');
+    assert.equal(degraded.has(gtaviMint), true, 'Liquid AMM pool remains available');
+  } finally {
+    globalThis.fetch = origFetch;
   }
 });

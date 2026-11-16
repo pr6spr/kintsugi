@@ -767,7 +767,9 @@ class RevivalWatcher:
         all_hot = [
             wc
             for wc in self._ring.values()
-            if wc.is_hot(now) and not self._store.is_on_cooldown(wc.mint, now)
+            if wc.is_hot(now)
+            and not self._store.is_on_cooldown(wc.mint, now)
+            and not self._store.is_rejected(wc.mint, now)
         ]
         if len(all_hot) > self._cfg.watch_hot_max_candidates:
             # Strictly prioritize candidates with live 5m volume (>= $25) so $0-volume
@@ -857,7 +859,9 @@ class RevivalWatcher:
                     await self._store.remove_watched_candidate(mint)
                     continue
 
-            on_cooldown = self._store.is_on_cooldown(mint, now)
+            on_cooldown = self._store.is_on_cooldown(mint, now) or self._store.is_rejected(
+                mint, now
+            )
             promoted = False
             # Refresh catalyst match in case slop bots reacted AFTER wakeup started or hours later,
             # while protecting <14d unranked Organic revivals (e.g. CYBERLEEK) from copycat poisoning!
@@ -901,14 +905,34 @@ class RevivalWatcher:
                 else:
                     wc.hot_until_ts = max(wc.hot_until_ts, now + 180.0)
 
-            # Reset stale tape buyers when idle, and prevent 48h SOL/USD drift from distorting entry_mcap
+            # Reset stale tape buyers when idle, prevent 48h SOL/USD drift from distorting entry_mcap,
+            # and ratchet entry_mcap down to quiet consolidation troughs (vol_5m < $50) so tokens like
+            # Huang ($20.5k -> $5.5k dormant -> $8.8k +59% 7.57x revival) aren't falsely flagged as
+            # `underwater_dead_cat` against a multi-hour-old peak while active dumps stay blocked!
             if snap.vol_5m == 0.0:
                 wc.tape_unique_buyers = 0
                 if (
                     snap.vol_1h == 0.0
                     and self._cfg.min_market_cap_usd <= snap.mcap <= self._cfg.ingest_max_market_cap_usd
                 ):
+                    if abs(snap.mcap - wc.entry_mcap) >= wc.entry_mcap * 0.05:
+                        promoted = True
                     wc.entry_mcap = snap.mcap
+                elif (
+                    wc.armed_at_ts == 0.0
+                    and self._cfg.min_market_cap_usd <= snap.mcap < wc.entry_mcap
+                ):
+                    if snap.mcap <= wc.entry_mcap * 0.95:
+                        promoted = True
+                    wc.entry_mcap = snap.mcap
+            elif (
+                wc.armed_at_ts == 0.0
+                and snap.vol_5m < 50.0
+                and self._cfg.min_market_cap_usd <= snap.mcap < wc.entry_mcap
+            ):
+                if snap.mcap <= wc.entry_mcap * 0.95:
+                    promoted = True
+                wc.entry_mcap = snap.mcap
 
             wc.last_snapshot = snap
             wc.peak_organic_buyers = max(wc.peak_organic_buyers, snap.num_organic_buyers_5m)
@@ -923,7 +947,7 @@ class RevivalWatcher:
     async def _evaluate_ignition(
         self, wc: WatchedCandidate, snap: TokenSnapshot, now_ts: float
     ) -> bool:
-        if self._store.is_on_cooldown(wc.mint, now_ts):
+        if self._store.is_on_cooldown(wc.mint, now_ts) or self._store.is_rejected(wc.mint, now_ts):
             return False
 
         # Early disarm check for armed Sniper setups:
@@ -984,6 +1008,21 @@ class RevivalWatcher:
         )
         if snap.buy_vol_5m < req_buy_vol:
             return False
+
+        # If Jupiter's 1h bucket proves <= $5 volume in the prior 55m before this 5m wakeup,
+        # re-anchor entry_mcap to the implied dormant trough even if Warm polling missed the quiet dip.
+        if (
+            not is_armed_window
+            and snap.vol_1h > 0.0
+            and (snap.vol_1h - snap.vol_5m) <= self._cfg.min_meaningful_swap_usd
+            and snap.price_change_5m >= self._cfg.sniper_min_price_change_5m_pct
+        ):
+            implied_trough = max(
+                self._cfg.min_market_cap_usd,
+                snap.mcap / (1.0 + snap.price_change_5m / 100.0),
+            )
+            if implied_trough < wc.entry_mcap:
+                wc.entry_mcap = implied_trough
 
         expansion = snap.mcap / max(1.0, wc.entry_mcap)
         if expansion < self._cfg.min_watch_mcap_expansion and snap.price_change_5m < 5.0:
@@ -1198,6 +1237,17 @@ class RevivalWatcher:
             await self._record_shadow_suppression(
                 wc, snap, breakdown, effective_buyers, now_ts, suppressed_reason
             )
+            if (
+                suppressed_reason == "score_above_sniper_max"
+                and self._cfg.sniper_max_score_cooldown_sec > 0.0
+            ):
+                wc.hot_until_ts = 0.0
+                await self._store.record_rejected(
+                    wc.mint,
+                    "score_above_sniper_max",
+                    ttl_seconds=self._cfg.sniper_max_score_cooldown_sec,
+                    now_ts=now_ts,
+                )
             return False
 
         if await self.is_meteora_primary_pool(wc.mint, now_ts):
@@ -1264,6 +1314,14 @@ class RevivalWatcher:
                 await self._record_shadow_suppression(
                     wc, snap, breakdown, effective_buyers, now_ts, "score_above_sniper_max"
                 )
+                if self._cfg.sniper_max_score_cooldown_sec > 0.0:
+                    wc.hot_until_ts = 0.0
+                    await self._store.record_rejected(
+                        wc.mint,
+                        "score_above_sniper_max",
+                        ttl_seconds=self._cfg.sniper_max_score_cooldown_sec,
+                        now_ts=now_ts,
+                    )
                 return False
 
             tape_reject = await self.verify_pre_fire_tape(
