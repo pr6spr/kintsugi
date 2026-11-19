@@ -37,7 +37,7 @@ from src.rate_limit import AsyncRateGate  # noqa: E402
 
 TZ_LOCAL = ZoneInfo("Europe/Istanbul")
 RE_ARMED = re.compile(
-    r"^(\S+)\s+.*ARMED SNIPER (.+?) \(([A-Za-z0-9]{8})\) \| mc=\$(\d+) \| score=([\d.]+)"
+    r"^(\S+)\s+.*ARMED (SNIPER|STEALTH) (.+?) \(([A-Za-z0-9]{8})\) \| mc=\$(\d+) \| score=([\d.]+)"
 )
 RE_SCORE_VER = re.compile(r'score_version\s*=\s*"([^"]+)"')
 
@@ -158,7 +158,7 @@ def parse_armed_events(since_ts: float) -> list[dict[str, Any]]:
         m = RE_ARMED.search(line)
         if not m:
             continue
-        iso_ts, sym, pref, mc_s, sc_s = m.groups()
+        iso_ts, kind_s, sym, pref, mc_s, sc_s = m.groups()
         try:
             arm_epoch = datetime.fromisoformat(iso_ts).timestamp()
         except Exception:
@@ -167,6 +167,7 @@ def parse_armed_events(since_ts: float) -> list[dict[str, Any]]:
             {
                 "iso_ts": iso_ts,
                 "armed_at": arm_epoch,
+                "arm_kind": "stealth" if kind_s == "STEALTH" else "sniper",
                 "symbol": sym,
                 "prefix": pref,
                 "armed_mc": int(mc_s),
@@ -606,6 +607,7 @@ async def run_audit(args: argparse.Namespace) -> dict[str, Any]:
                     "time": fmt_hm(float(r["alerted_at"])),
                     "symbol": r["symbol"],
                     "mint": mint,
+                    "setup_type": str(r.get("setup_type") or "revival"),
                     "cat": r["matched_keyword"] if r["catalyst_echo"] else "",
                     "score": round(float(r["total_score"]), 1),
                     "scan_mc": round(scan_mc),
@@ -687,6 +689,7 @@ async def run_audit(args: argparse.Namespace) -> dict[str, Any]:
                 "time": fmt_hm(float(r["alerted_at"])),
                 "symbol": r["symbol"],
                 "mint": mint,
+                "setup_type": str(r.get("setup_type") or "revival"),
                 "reason": r["suppressed_reason"],
                 "cat": r["matched_keyword"] if r["catalyst_echo"] else "",
                 "score": round(float(r["total_score"]), 1),
@@ -723,7 +726,8 @@ async def run_audit(args: argparse.Namespace) -> dict[str, Any]:
             now_mc = snap_now.mcap if snap_now else 0.0
             armed_mc = float(ev["armed_mc"] or 1.0)
             fired = mint in live_mint_set
-            holding_now = (not fired) and (now_ts - float(ev["armed_at"]) < 65.0)
+            hold_window = 200.0 if ev.get("arm_kind") == "stealth" else 65.0
+            holding_now = (not fired) and (now_ts - float(ev["armed_at"]) < hold_window)
 
             peak_mc = max(armed_mc, now_mc)
             if fired and mint in live_by_mint:
@@ -802,8 +806,10 @@ async def run_audit(args: argparse.Namespace) -> dict[str, Any]:
                 ohlcv = await get_ohlcv_cached(m, start_check, base_px, entry_mc)
                 win_open_mc = float(ohlcv.get("window_open_mcap") or max(entry_mc, s.mcap))
                 win_peak_mc = float(ohlcv.get("peak_mcap") or 0.0)
-                if win_open_mc > 25000.0:
-                    # Already above sniper range before this audit window started
+                is_coiled_watch = bool(w.get("coiled_candidate")) or bool(s.graduated_pool)
+                max_open_mc = 250000.0 if is_coiled_watch else 25000.0
+                if win_open_mc > max_open_mc:
+                    # Already above lane range before this audit window started
                     continue
                 peak_mc = max(s.mcap if win_peak_mc > 0 else 0.0, win_peak_mc)
                 win_x = round(peak_mc / max(1.0, win_open_mc), 2)
@@ -961,21 +967,30 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"**Instant Fade (<1.15x close)**: `{ls['instant_fade_pct']}%`"
         )
         lines.append("")
-        lines.append("| Time | Symbol | Mint | Score | Scan MC | Buy5m / Net5m | Skew / Buyers | 5m / 1h % | Peak MC (`PeakX` / `CloseX`) | DD Pre-Peak | Now MC (`NowX`) |")
-        lines.append("| :--- | :--- | :--- | ---: | ---: | :--- | :--- | :--- | :--- | ---: | :--- |")
+        lines.append("| Time | Symbol | Lane | Mint | Score | Scan MC | Buy5m / Net5m | Skew / Buyers | 5m / 1h % | Peak MC (`PeakX` / `CloseX`) | DD Pre-Peak | Now MC (`NowX`) |")
+        lines.append("| :--- | :--- | :--- | :--- | ---: | ---: | :--- | :--- | :--- | :--- | ---: | :--- |")
         for c in report["live_calls"]:
             dd = f"{c['dd_before_peak_x']}x" if c["dd_before_peak_x"] is not None else "-"
+            lane_tag = (
+                "stealth"
+                if c.get("setup_type") == "stealth_accum"
+                else (
+                    "coiled"
+                    if c.get("setup_type") == "coiled_breakout"
+                    else ("cat" if c.get("cat") else "revival")
+                )
+            )
             lines.append(
-                f"| `{c['time']}` | `{c['symbol']}` | `{c['mint']}` | `{c['score']}` | "
+                f"| `{c['time']}` | `{c['symbol']}` | `{lane_tag}` | `{c['mint']}` | `{c['score']}` | "
                 f"`${c['scan_mc']:,}` | `${c['buy5m']:,}` / `${c['net5m']:,}` | `{c['skew']}%` / `{c['buyers']}` | "
                 f"`{c['chg5m']}%` / `{c['chg1h']}%` | `${c['peak_mc']:,}` (`{c['peak_x']}x` / `{c['peak_close_x']}x`) | "
                 f"`{dd}` | `${c['now_mc']:,}` (`{c['now_x']}x`) |"
             )
     lines.append("")
 
-    lines.append("## 2. Sniper 45s Hold & Pre-Fire Tape (`ARMED SNIPER`)")
+    lines.append("## 2. Hold & Pre-Fire Tape (`ARMED SNIPER` / `ARMED STEALTH`)")
     if not report["armed_events"]:
-        lines.append("_No `ARMED SNIPER` events in journal for this window._")
+        lines.append("_No `ARMED SNIPER` / `ARMED STEALTH` events in journal for this window._")
     else:
         summary_bits = ", ".join(f"`{k}={v}`" for k, v in report["armed_summary"].items())
         lines.append(f"- **Outcomes**: {summary_bits}")

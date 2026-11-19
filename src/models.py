@@ -41,15 +41,27 @@ class TokenSnapshot:
     sell_vol_5m: float = 0.0
     buy_organic_vol_5m: float = 0.0
     vol_1h: float = 0.0
+    buy_vol_1h: float = 0.0
+    sell_vol_1h: float = 0.0
+    buy_organic_vol_1h: float = 0.0
     vol_6h: float = 0.0
+    buy_vol_6h: float = 0.0
+    sell_vol_6h: float = 0.0
     vol_24h: float = 0.0
     num_buys_5m: int = 0
     num_sells_5m: int = 0
     num_traders_5m: int = 0
     num_organic_buyers_5m: int = 0
     num_net_buyers_5m: int = 0
+    num_buys_1h: int = 0
+    num_sells_1h: int = 0
+    num_traders_1h: int = 0
+    num_organic_buyers_1h: int = 0
+    num_net_buyers_1h: int = 0
+    num_net_buyers_6h: int = 0
     price_change_5m: float = 0.0
     price_change_1h: float = 0.0
+    price_change_6h: float = 0.0
     price_change_24h: float = 0.0
     mint_authority_disabled: bool = True
     freeze_authority_disabled: bool = True
@@ -66,6 +78,23 @@ class TokenSnapshot:
         if self.num_buys_5m + self.num_sells_5m > 0:
             return self.num_buys_5m / (self.num_buys_5m + self.num_sells_5m)
         return 0.0
+
+    @property
+    def net_buy_1h(self) -> float:
+        return self.buy_vol_1h - self.sell_vol_1h
+
+    @property
+    def buy_skew_1h(self) -> float:
+        total = self.buy_vol_1h + self.sell_vol_1h
+        if total > 0:
+            return self.buy_vol_1h / total
+        if self.num_buys_1h + self.num_sells_1h > 0:
+            return self.num_buys_1h / (self.num_buys_1h + self.num_sells_1h)
+        return 0.0
+
+    @property
+    def is_graduated_amm(self) -> bool:
+        return bool(self.graduated_pool) or (not self.launchpad and self.liquidity >= 4500.0)
 
     def age_minutes(self, now_ts: float) -> float | None:
         if self.created_at_ts is None or self.created_at_ts <= 0:
@@ -113,6 +142,17 @@ class SilenceAuditResult:
 
 
 @dataclass(slots=True)
+class CoiledTapeResult:
+    passed: bool
+    reason: str
+    accum_wallets: int = 0
+    retention_ratio: float = 0.0
+    top_wallet_share: float = 0.0
+    span_seconds: float = 0.0
+    active_5m_buckets: int = 0
+
+
+@dataclass(slots=True)
 class WatchedCandidate:
     mint: str
     symbol: str
@@ -132,6 +172,15 @@ class WatchedCandidate:
     og_rank: int | None = None
     peak_organic_buyers: int = 0
     silence_verified: bool = False
+    coiled_candidate: bool = False
+    accum_verified: bool = False
+    stealth_verified: bool = False
+    initial_holders: int = 0
+    accum_tape_wallets: int = 0
+    accum_retention_ratio: float = 0.0
+    stealth_active_buckets: int = 0
+    stealth_alerted_mcap: float = 0.0
+    armed_lane: str = ""
     last_tape_check_ts: float = 0.0
     armed_at_ts: float = 0.0
     armed_mcap: float = 0.0

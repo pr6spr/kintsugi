@@ -84,6 +84,7 @@ async def test_warm_tier_staggers_across_4_shards_and_caps_same_keyword_bursts(
         watch_poll_interval_sec=3.0,
         watch_warm_poll_interval_sec=12.0,
         sniper_mode=False,
+        revival_mode=True,
     )
     store = StateStore(cfg.db_path)
     await store.open()
@@ -193,7 +194,7 @@ async def test_alert_call_log_persists_immutable_subscores_and_repeat_waves(tmp_
     store = StateStore(db_file)
     await store.open()
 
-    cfg = ScannerConfig(alert_cooldown_seconds=3600, sniper_mode=False)
+    cfg = ScannerConfig(alert_cooldown_seconds=3600, sniper_mode=False, revival_mode=True)
     gate = AsyncRateGate(4, 20.0)
     jup = JupiterClient(SecretStr(""), gate)
     be = BirdeyeClient(SecretStr(""), gate, BirdeyeCuGovernor(store))

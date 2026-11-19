@@ -58,8 +58,14 @@ const store = new PaperStore(cfg.dbPath);
 const scanner = new KintsugiReader(cfg.scannerDbPath);
 const tg = new TelegramApi(cfg.telegramBotToken, log);
 const fills = { feeBps: cfg.feeBps, slippageBps: cfg.slippageBps };
-const sizing = { callUsd: cfg.callUsd, supplyPct: cfg.supplyPct, cashGate: !(cfg.callUsd > 0) };
-const sweetSpot: SweetSpotRule = { organicOnly: cfg.organicOnly, minScore: cfg.minScore, maxScore: cfg.maxScore };
+const sizing = { callUsd: cfg.callUsd, supplyPct: cfg.supplyPct, cashGate: cfg.cashGate };
+const sweetSpot: SweetSpotRule = {
+  organicOnly: cfg.organicOnly,
+  includeCoiled: cfg.includeCoiled,
+  includeStealth: cfg.includeStealth,
+  minScore: cfg.minScore,
+  maxScore: cfg.maxScore,
+};
 const owner = {
   timeStopMs: cfg.timeStopMs,
   timeStopMultiple: cfg.timeStopMultiple,
@@ -149,6 +155,7 @@ function card(row: PositionRow): { text: string; keyboard: InlineKeyboard } {
     owner: ownerText,
     pendingMode: queued?.mode ?? null,
     closeReason: row.closeReason,
+    lane: typeof row.state.lane === 'string' ? row.state.lane : null,
   });
 }
 
@@ -265,7 +272,13 @@ function takeCall(call: CallRow, now: number, entrySample?: LiveSample): void {
       score: call.totalScore,
       label: call.convictionLabel,
       catalystEcho: call.catalystEcho,
-      reason: call.catalystEcho ? 'catalyst' : 'score_outside_sweet_spot',
+      reason: call.catalystEcho
+        ? 'catalyst'
+        : call.setupType === 'stealth_accum'
+          ? 'stealth_disabled'
+          : call.setupType === 'coiled_breakout'
+            ? 'coiled_disabled'
+            : 'score_outside_sweet_spot',
     });
     return;
   }
@@ -642,6 +655,7 @@ function status(): string {
   const totals = store.totals();
   return statusReport({
     ticketUsd: cfg.callUsd > 0 ? cfg.callUsd : null,
+    cashGate: cfg.cashGate,
     startUsd: Number(store.getKv('startUsd') ?? cfg.startUsd),
     cashUsd: store.cash(),
     equityUsd: equity(),
@@ -806,15 +820,15 @@ async function start(): Promise<void> {
   void sender();
   for (const row of store.openPositions()) if (row.cardMessageId !== null) enqueue({ kind: 'edit', positionId: row.id });
 
-  const filterDesc = `${cfg.organicOnly ? 'Organic ' : ''}score ${cfg.minScore.toFixed(1)}–${cfg.maxScore.toFixed(1)}`;
+  const filterDesc = `${cfg.includeStealth && cfg.includeCoiled ? '🧲 Stealth + 🏺 Coiled · ' : ''}score ${cfg.minScore.toFixed(1)}–${cfg.maxScore.toFixed(1)}`;
   if (firstStart) {
     enqueue({
       kind: 'text',
       text: [
         ...(cfg.callUsd > 0
           ? [
-              `🏺 Kintsugi Paper live with a ${ticket(cfg.callUsd)} per call (new ledger; cards from any older ledger no longer act).`,
-              `Every sweet-spot call (${filterDesc}) from Kintsugi is bought at its call price for the ${ticket(cfg.callUsd)}, all-in.`,
+              `🏺 Kintsugi Paper v6.0 live with ${usd(cfg.startUsd)} capital and a ${ticket(cfg.callUsd)} per call (${cfg.cashGate ? 'cash-gated' : 'notional bankroll'}; new ledger — cards from any older ledger no longer act).`,
+              `Trades both v6.0 accumulation lanes (${filterDesc}) independently for ${ticket(cfg.callUsd)} all-in per call so /stats compares Stealth vs. Coiled head-to-head.`,
             ]
           : [
               `🏺 Kintsugi Paper live with ${usd(cfg.startUsd)} capital (new ledger; cards from any older ledger no longer act).`,
@@ -858,6 +872,8 @@ async function start(): Promise<void> {
       body = JSON.stringify({
         ...health,
         sweetSpot,
+        callUsd: cfg.callUsd,
+        cashGate: cfg.cashGate,
         supplyPct: cfg.supplyPct,
         uptimeS: Math.round((now - health.startedAt) / 1000),
         cash: store.cash(),

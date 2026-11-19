@@ -1,9 +1,10 @@
 /**
- * Kintsugi Paper-Trade Bot configuration:
+ * Kintsugi Paper-Trade Bot configuration (v6.0 Two-Stage Accumulation):
  * - Attached read-only to Kintsugi's SQLite database (`data/kintsugi.sqlite`, `alert_call_log` where `dispatched = 1`).
- * - Trades ONLY the Organic sweet spot (`catalyst_echo == 0`, `64.0 <= total_score <= 80.9`).
- * - Sizes each taken call at `2.5%` of total token supply (`PAPER_CALL_USD = 0`, `PAPER_SUPPLY_PCT = 2.5`) on `$10,000`
- *   starting capital (`PAPER_START_USD = 10000`), cash-gated on its own SQLite ledger (`data/kintsugi-paper.sqlite`).
+ * - Trades both v6.0 scanner lanes (`🧲 [STEALTH ACCUMULATION]` 65.0–84.9 and `🏺 [COILED BREAKOUT]` 64.0–80.9)
+ *   independently so `/stats` compares `stealth accumulation` vs. `coiled breakout` head-to-head.
+ * - Sizes each taken call at a `$500` fixed ticket (`PAPER_CALL_USD = 500`, `2.5%` of `$20,000` starting capital,
+ *   cash-gated via `PAPER_CASH_GATE = 1`) on `data/kintsugi-paper-v6.sqlite`.
  * - Runs Hopper-agent's exact Normal / Conviction exit plays and owner-only private Telegram DM panels.
  */
 import { existsSync } from 'node:fs';
@@ -39,13 +40,13 @@ if (!/^[1-9][0-9]{4,15}$/.test(chatId)) {
   throw new Error("PAPER_TELEGRAM_CHAT_ID must be the owner's private chat (a positive user id)");
 }
 
-const callUsd = num('PAPER_CALL_USD', 0);
+const callUsd = num('PAPER_CALL_USD', 500);
 if (!(callUsd >= 0)) {
   throw new Error('PAPER_CALL_USD must be a ticket in USD, or 0 for supply-share sizing');
 }
 
 const minScore = num('PAPER_MIN_SCORE', 64.0);
-const maxScore = num('PAPER_MAX_SCORE', 80.9);
+const maxScore = num('PAPER_MAX_SCORE', 84.9);
 if (!(maxScore >= minScore)) {
   throw new Error('PAPER_MAX_SCORE must be >= PAPER_MIN_SCORE');
 }
@@ -57,16 +58,22 @@ export const paperConfig = {
   ownerId: Number(chatId),
   dataDir,
   scannerDbPath: scannerDbOverride ? resolve(scannerDbOverride) : `${dataDir}/kintsugi.sqlite`,
-  dbPath: ledgerPath ? resolve(ledgerPath) : `${dataDir}/kintsugi-paper.sqlite`,
+  dbPath: ledgerPath ? resolve(ledgerPath) : `${dataDir}/kintsugi-paper-v6.sqlite`,
   pausedFlag: `${dataDir}/kintsugi-paper.paused`,
   healthPort: num('PAPER_HEALTH_PORT', 8791),
-  startUsd: num('PAPER_START_USD', 10_000),
-  /** 0 = supply-share sizing (`PAPER_SUPPLY_PCT`% of supply, cash-gated against `cash`). */
+  startUsd: num('PAPER_START_USD', 20_000),
+  /** >0 = fixed all-in USD ticket per call (`$500` default); 0 = supply-share sizing (`PAPER_SUPPLY_PCT`% of supply). */
   callUsd,
-  /** Target percentage of each sweet-spot token's total supply (`2.5%` = 25M on a 1B token). */
+  /** Enforces real bankroll cash gating (`cash >= spendUsd`) even on fixed-ticket sizing (`PAPER_CASH_GATE=1`). */
+  cashGate: num('PAPER_CASH_GATE', 1) !== 0,
+  /** Target percentage of each sweet-spot token's total supply when `callUsd == 0`. */
   supplyPct: num('PAPER_SUPPLY_PCT', 2.5),
-  /** Sweet-spot filter: Organic calls only (`catalyst_echo == 0`) within `[minScore, maxScore]`. */
+  /** Blocks legacy Catalyst Revival calls (`catalyst_echo == 1` on `revival`); copycat-matched Accumulation calls stay allowed. */
   organicOnly: num('PAPER_ORGANIC_ONLY', 1) !== 0,
+  /** Trades Mode A (`🏺 [COILED BREAKOUT]`, `<= $250k` MCap) by default in v6.0 (`PAPER_INCLUDE_COILED=1`). */
+  includeCoiled: num('PAPER_INCLUDE_COILED', 1) !== 0,
+  /** Trades Mode B (`🧲 [STEALTH ACCUMULATION]`, `<= $250k` MCap) by default in v6.0 (`PAPER_INCLUDE_STEALTH=1`). */
+  includeStealth: num('PAPER_INCLUDE_STEALTH', 1) !== 0,
   minScore,
   maxScore,
   /** First start only: 0 starts after the newest existing alert so historical calls are not replayed. */

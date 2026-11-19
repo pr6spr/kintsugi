@@ -23,7 +23,7 @@ async def test_sniper_mode_filters_noise_logs_shadow_counterfactuals_and_confirm
     tmp_path: Path,
 ) -> None:
     db_file = tmp_path / "sniper.sqlite"
-    cfg = ScannerConfig(db_path=db_file)  # Default: sniper_mode=True!
+    cfg = ScannerConfig(db_path=db_file, revival_mode=True)  # Default: sniper_mode=True!
     assert cfg.sniper_mode is True
     assert cfg.sniper_max_mcap_catalyst_usd == 20000.0
     assert cfg.sniper_max_mcap_organic_usd == 20000.0
@@ -285,7 +285,7 @@ async def test_canonical_og_dominance_and_wash_bot_deployer_guards(
     assert _net_accumulating_buyers(ping_pong, min_usd=5.0) == {"RealHolder"}
 
     db_file = tmp_path / "canonical_dom.sqlite"
-    cfg = ScannerConfig(db_path=db_file)
+    cfg = ScannerConfig(db_path=db_file, revival_mode=True)
     store = StateStore(db_file)
     await store.open()
 
@@ -519,7 +519,7 @@ async def test_v4_fixes_longuro_self_disarm_fading_hold_nicki_inflow_and_organic
     assert health_bd.velocity_pts >= 10.0
 
     db_file = tmp_path / "v4_fixes.sqlite"
-    cfg = ScannerConfig(db_path=db_file)
+    cfg = ScannerConfig(db_path=db_file, revival_mode=True)
     assert cfg.sniper_confirm_hold_min_ratio == 0.98
     assert cfg.sniper_confirm_hold_seconds == 45.0
     assert cfg.sniper_max_price_change_5m_pct == 105.0
@@ -700,7 +700,7 @@ async def test_v4_fixes_longuro_self_disarm_fading_hold_nicki_inflow_and_organic
     ) as cur:
         log_rows = {r[0]: r for r in await cur.fetchall()}
 
-    assert log_rows["LonguroMint"][1] == "v5.6"
+    assert log_rows["LonguroMint"][1] == "v6.0"
     assert log_rows["LonguroMint"][2] == 1
     assert log_rows["LonguroMint"][4] > 0.0
     assert log_rows["NickiZeroSellMint"][2] == 1
@@ -716,7 +716,7 @@ async def test_v4_fixes_longuro_self_disarm_fading_hold_nicki_inflow_and_organic
 @pytest.mark.asyncio
 async def test_v5_anti_pump_and_dump_guards(tmp_path: Path) -> None:
     db_file = tmp_path / "v5_anti_pnd.sqlite"
-    cfg = ScannerConfig(db_path=db_file)
+    cfg = ScannerConfig(db_path=db_file, revival_mode=True)
     store = StateStore(db_file)
     await store.open()
 
@@ -923,10 +923,10 @@ async def test_v5_1_gta_20k_cap_no_holder_or_devmints_cap_and_txs_cu_fallback(
     from src.prefilter import evaluate_prefilter
 
     db_file = tmp_path / "v5_1.sqlite"
-    cfg = ScannerConfig(db_path=db_file)
-    assert cfg.birdeye_screener_daily_cu == 48000
+    cfg = ScannerConfig(db_path=db_file, revival_mode=True)
+    assert cfg.birdeye_screener_daily_cu == 42000
     assert cfg.birdeye_turbo_daily_cu == 4000
-    assert cfg.birdeye_txs_daily_cu == 28000
+    assert cfg.birdeye_txs_daily_cu == 34000
     assert cfg.sniper_max_mcap_organic_usd == 20000.0
     assert cfg.sniper_max_mcap_catalyst_usd == 20000.0
     assert cfg.sniper_armed_max_mcap_usd == 30000.0
@@ -1064,9 +1064,9 @@ async def test_v5_1_gta_20k_cap_no_holder_or_devmints_cap_and_txs_cu_fallback(
     await watcher.enroll_candidate(gta_arm, age_minutes=15413.0, now_ts=t0 + 5.0)
     assert watcher._ring[gta_mint].armed_at_ts == t0 + 5.0
 
-    # 4) Exhaust Birdeye txs CU sub-bucket (28,000 / 28,000) and verify ungraduated curve (DCYC pattern:
+    # 4) Exhaust Birdeye txs CU sub-bucket (34,000 / 34,000) and verify ungraduated curve (DCYC pattern:
     #    num_organic_buyers_5m=0, num_traders_5m=6, num_net_buyers_5m=6) still resolves 6 buyers & arms!
-    assert await gov.try_consume("txs", 28000) is True
+    assert await gov.try_consume("txs", 34000) is True
     assert await be.can_fetch_txs() is False
 
     dcyc_arm = TokenSnapshot(
@@ -1164,7 +1164,7 @@ async def test_v5_2_mev_stampede_exemptions_and_mid_mcap_momentum_guards(
     assert "again" not in extract_keywords("SHIT", "Ah shit, here we go again.")
 
     db_file = tmp_path / "v5_2.sqlite"
-    cfg = ScannerConfig(db_path=db_file)
+    cfg = ScannerConfig(db_path=db_file, revival_mode=True)
     store = StateStore(db_file)
     await store.open()
 
@@ -1484,7 +1484,7 @@ async def test_v5_3_catalyst_floor_equalization_and_below_72_catalyst_suppressio
     tmp_path: Path,
 ) -> None:
     db_file = tmp_path / "v5_3.sqlite"
-    cfg = ScannerConfig(db_path=db_file)
+    cfg = ScannerConfig(db_path=db_file, revival_mode=True)
     assert cfg.sniper_min_buy_vol_catalyst_usd == 900.0
     assert cfg.sniper_min_net_inflow_catalyst_usd == 550.0
     assert cfg.sniper_min_buyers_catalyst == 5
@@ -1683,11 +1683,11 @@ async def test_v5_3_catalyst_floor_equalization_and_below_72_catalyst_suppressio
     ) as cur:
         log_map = {r[0]: (r[1], r[2], r[3]) for r in await cur.fetchall()}
 
-    assert log_map["CatLowBuy720"] == ("v5.6", 0, "insufficient_buy_vol")
-    assert log_map["CatFourBuyers"] == ("v5.6", 0, "insufficient_buyers")
-    assert log_map["CatSub72Score"] == ("v5.6", 0, "score_below_sniper_min")
-    assert log_map["DogcoinStrongOrg"] == ("v5.6", 1, "")
-    assert log_map["HighConvCatWinner"] == ("v5.6", 1, "")
+    assert log_map["CatLowBuy720"] == ("v6.0", 0, "insufficient_buy_vol")
+    assert log_map["CatFourBuyers"] == ("v6.0", 0, "insufficient_buyers")
+    assert log_map["CatSub72Score"] == ("v6.0", 0, "score_below_sniper_min")
+    assert log_map["DogcoinStrongOrg"] == ("v6.0", 1, "")
+    assert log_map["HighConvCatWinner"] == ("v6.0", 1, "")
 
     await jup.close()
     await be.close()
@@ -1702,9 +1702,9 @@ async def test_v5_4_sub900_stairstep_block_stampede_and_mid_conviction(
     from dataclasses import replace
 
     db_file = tmp_path / "v5_4.sqlite"
-    cfg = ScannerConfig(db_path=db_file)
+    cfg = ScannerConfig(db_path=db_file, revival_mode=True)
     assert cfg.sniper_zero_sell_min_net_inflow_organic_usd == 900.0
-    assert cfg.birdeye_screener_daily_cu == 48000
+    assert cfg.birdeye_screener_daily_cu == 42000
     assert cfg.birdeye_turbo_daily_cu == 4000
     assert cfg.birdeye_turbo_interval_sec == 45.0
 
@@ -1828,11 +1828,11 @@ async def test_v5_4_sub900_stairstep_block_stampede_and_mid_conviction(
     ) as cur:
         log_map = {r[0]: (r[1], r[2], r[3]) for r in await cur.fetchall()}
 
-    assert log_map["CiThinStair"] == ("v5.6", 0, "insufficient_buy_vol")
-    assert log_map["PumpcatThinStair"] == ("v5.6", 0, "insufficient_buy_vol")
-    assert log_map["VisitzThinStair"] == ("v5.6", 0, "insufficient_buy_vol")
-    assert log_map["SiStampedeWinner"] == ("v5.6", 1, "")
-    assert log_map["OptimisticConvictionWinner"] == ("v5.6", 1, "")
+    assert log_map["CiThinStair"] == ("v6.0", 0, "insufficient_buy_vol")
+    assert log_map["PumpcatThinStair"] == ("v6.0", 0, "insufficient_buy_vol")
+    assert log_map["VisitzThinStair"] == ("v6.0", 0, "insufficient_buy_vol")
+    assert log_map["SiStampedeWinner"] == ("v6.0", 1, "")
+    assert log_map["OptimisticConvictionWinner"] == ("v6.0", 1, "")
 
     await jup.close()
     await be.close()
@@ -1848,7 +1848,7 @@ async def test_v5_5_cyberleek_organic_protection_skew_tightening_and_30k_armed_c
     from src.models import NewLaunchEvent
 
     db_file = tmp_path / "v5_5.sqlite"
-    cfg = ScannerConfig(db_path=db_file)
+    cfg = ScannerConfig(db_path=db_file, revival_mode=True)
     assert cfg.sniper_stampede_min_buy_skew == 0.68
     assert cfg.sniper_stampede_ultra_min_buyers == 18
     assert cfg.sniper_stampede_ultra_min_buy_skew == 0.62
@@ -2069,11 +2069,11 @@ async def test_v5_5_cyberleek_organic_protection_skew_tightening_and_30k_armed_c
     ) as cur:
         log_map = {r[0]: (r[1], r[2], r[3]) for r in await cur.fetchall()}
 
-    assert log_map["BrianCatalystFade"] == ("v5.6", 0, "heavy_sell_distribution")
-    assert log_map["TompearlDecayFade"] == ("v5.6", 0, "heavy_sell_distribution")
-    assert log_map["CyberleekOrgWinner"] == ("v5.6", 1, "")
-    assert log_map["OrangesWinner"] == ("v5.6", 1, "")
-    assert log_map["KimbtcBreakoutWinner"] == ("v5.6", 1, "")
+    assert log_map["BrianCatalystFade"] == ("v6.0", 0, "heavy_sell_distribution")
+    assert log_map["TompearlDecayFade"] == ("v6.0", 0, "heavy_sell_distribution")
+    assert log_map["CyberleekOrgWinner"] == ("v6.0", 1, "")
+    assert log_map["OrangesWinner"] == ("v6.0", 1, "")
+    assert log_map["KimbtcBreakoutWinner"] == ("v6.0", 1, "")
 
     await jup.close()
     await be.close()
@@ -2089,7 +2089,7 @@ async def test_meteora_launchpad_and_pool_exclusion(tmp_path: Path) -> None:
     from src.prefilter import evaluate_prefilter
 
     db_file = tmp_path / "no_meteora.sqlite"
-    cfg = ScannerConfig(db_path=db_file)
+    cfg = ScannerConfig(db_path=db_file, revival_mode=True)
     assert cfg.avoid_meteora is True
 
     store = StateStore(db_file)
@@ -2248,7 +2248,7 @@ async def test_v5_6_max_score_cap_and_txs_cu_trim(tmp_path: Path) -> None:
     from dataclasses import replace
 
     db_file = tmp_path / "v5_6.sqlite"
-    cfg = ScannerConfig(db_path=db_file)
+    cfg = ScannerConfig(db_path=db_file, revival_mode=True)
     assert cfg.sniper_max_alert_score == 80.9
     assert cfg.sniper_max_catalyst_alert_score == 80.9
     assert cfg.sniper_tape_buyer_poll_cooldown_sec == 20.0
@@ -2440,8 +2440,8 @@ async def test_v5_6_max_score_cap_and_txs_cu_trim(tmp_path: Path) -> None:
     ) as cur:
         log_map = {r[0]: (r[1], r[2], r[3]) for r in await cur.fetchall()}
 
-    assert log_map["ConwayBlowoffPreArm"] == ("v5.6", 0, "score_above_sniper_max")
-    assert log_map["SolFaucPostHoldBlowoff"] == ("v5.6", 0, "score_above_sniper_max")
+    assert log_map["ConwayBlowoffPreArm"] == ("v6.0", 0, "score_above_sniper_max")
+    assert log_map["SolFaucPostHoldBlowoff"] == ("v6.0", 0, "score_above_sniper_max")
 
     await jup.close()
     await be.close()
@@ -2460,6 +2460,7 @@ async def test_huang_dormant_trough_reanchor_and_midnight_blowoff_cooldown(
         sniper_mode=True,
         sniper_confirm_hold_seconds=45.0,
         avoid_meteora=False,
+        revival_mode=True,
     )
     store = StateStore(cfg.db_path)
     await store.open()
@@ -2647,6 +2648,141 @@ async def test_huang_dormant_trough_reanchor_and_midnight_blowoff_cooldown(
     # After 30m+1s (t0 + 2001s), if a genuine second revival occurs, the cooldown has expired cleanly:
     await watcher.poll_once(now_ts=t0 + 2005.0)
     assert watcher._ring["MidnightBacksideMint"].armed_at_ts == t0 + 2005.0
+
+    await jup.close()
+    await be.close()
+    await rpc.close()
+    await store.close()
+
+
+@pytest.mark.asyncio
+async def test_coiled_candidate_flag_never_locks_out_sub25k_revival_lane(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+
+    cfg = ScannerConfig(
+        db_path=tmp_path / "coiled_revival_fallthrough.sqlite",
+        revival_mode=True,
+        coiled_mode=True,
+        stealth_mode=True,
+        sniper_mode=True,
+        sniper_confirm_hold_seconds=45.0,
+        avoid_meteora=False,
+    )
+    store = StateStore(cfg.db_path)
+    await store.open()
+
+    gate = AsyncRateGate(4, 20.0)
+    jup = JupiterClient(SecretStr(""), gate)
+    gov = BirdeyeCuGovernor(
+        store,
+        daily_total_cap=cfg.birdeye_daily_cu_budget,
+        screener_cap=cfg.birdeye_screener_daily_cu,
+        turbo_cap=cfg.birdeye_turbo_daily_cu,
+        txs_cap=cfg.birdeye_txs_daily_cu,
+    )
+    be = BirdeyeClient(SecretStr("test-be-key"), gate, gov)
+    rpc = SolanaRpcFallback(SecretStr(""), gate)
+    cat = CatalystDetector(cfg, store)
+
+    dispatched: list[tuple[str, str]] = []
+    t0 = 1_803_000_000.0
+
+    async def on_alert(
+        wc: WatchedCandidate, _s: TokenSnapshot, bd: RevivalScoreBreakdown
+    ) -> bool:
+        dispatched.append((wc.mint, bd.label))
+        return True
+
+    # Swap tape proves 3h pre-wakeup silence + 8 fresh wakeup buyers in the past 2m (span < 12m, so NOT coiled!)
+    async def fake_swaps(
+        mint: str, limit: int = 30, offset: int = 0
+    ) -> tuple[list[SwapEvent], bool]:
+        swaps = [
+            SwapEvent(f"w_{i}", t0 + 110.0 + i * 5.0, 160.0, "buy", f"Buyer_{i}", 0.0000095)
+            for i in range(8)
+        ] + [
+            SwapEvent("old_1", t0 - 3 * 3600.0, 200.0, "buy", "OldBuyer", 0.0000050)
+        ]
+        return swaps, True
+
+    be.get_recent_swaps = fake_swaps  # type: ignore[method-assign]
+    watcher = RevivalWatcher(cfg, store, jup, be, rpc, cat, on_alert=on_alert)
+
+    # 1) Multi-wave older OG ($5,800 MCap, 3d old, had $1,500 24h vol yesterday, $0 prior 55m vol)
+    #    enrolled on an $80 scout poke -> latches `silence_verified=True` (55m >= 45m) at 0 txs CUs!
+    scout = TokenSnapshot(
+        mint="MultiWaveScoutRevival",
+        symbol="MWAVE",
+        name="Multi Wave Revival",
+        mcap=5800.0,
+        liquidity=4400.0,
+        usd_price=0.0000058,
+        created_at_ts=t0 - 3 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=95,
+        top_holders_pct=24.0,
+        vol_5m=80.0,
+        buy_vol_5m=80.0,
+        vol_1h=80.0,
+        vol_24h=1580.0,
+    )
+    await watcher.enroll_candidate(scout, age_minutes=4320.0, now_ts=t0)
+    assert watcher._ring["MultiWaveScoutRevival"].silence_verified is True
+
+    # 2) Even if a sub-$20k candidate was marked `coiled_candidate=True` with `silence_verified=False`
+    #    (the exact state of 145 watched rows on Nov 19!) and wakes up as a single-candle revival
+    #    (+58% 5m, rejected by Coiled `uncoiled_curve_extension` / `<12m` span), it MUST fall through
+    #    to `_evaluate_revival_lane`, arm, and dispatch as `HIGH CONVICTION REVIVAL`!
+    hijacked_init = replace(
+        scout,
+        mint="HijackedRevivalMint",
+        symbol="REVIVE",
+        vol_5m=120.0,
+        buy_vol_5m=120.0,
+        vol_1h=980.0,
+        buy_vol_1h=820.0,
+        sell_vol_1h=160.0,
+        num_organic_buyers_1h=6,
+        price_change_1h=12.0,
+    )
+    await watcher.enroll_candidate(
+        hijacked_init, age_minutes=4320.0, is_coiled_candidate=True, now_ts=t0 + 10.0
+    )
+    wc_hj = watcher._ring["HijackedRevivalMint"]
+    assert wc_hj.coiled_candidate is True
+    assert wc_hj.silence_verified is False
+
+    # Breakout candle (+58% 5m, $1,280 buy5m / $180 sell5m, prior_55m=$620 > $500 so Coiled runs first & rejects +58% curve)
+    revival_breakout = replace(
+        hijacked_init,
+        mcap=9160.0,
+        usd_price=0.00000916,
+        liquidity=5600.0,
+        vol_5m=1460.0,
+        buy_vol_5m=1280.0,
+        sell_vol_5m=180.0,
+        vol_1h=2080.0,
+        buy_vol_1h=1800.0,
+        sell_vol_1h=280.0,
+        num_organic_buyers_5m=8,
+        num_organic_buyers_1h=12,
+        price_change_5m=58.0,
+        price_change_1h=68.0,
+    )
+
+    async def fake_mints_hj(_m: list[str]) -> dict[str, TokenSnapshot]:
+        return {"HijackedRevivalMint": revival_breakout}
+
+    jup.get_by_mints = fake_mints_hj  # type: ignore[method-assign]
+    await watcher.poll_once(now_ts=t0 + 120.0)
+    assert wc_hj.silence_verified is True
+    assert wc_hj.armed_at_ts == t0 + 120.0
+    assert wc_hj.armed_lane != "coiled_breakout"
+
+    await watcher.poll_once(now_ts=t0 + 168.0)
+    assert dispatched == [("HijackedRevivalMint", "HIGH CONVICTION REVIVAL")]
 
     await jup.close()
     await be.close()

@@ -64,7 +64,9 @@ class DiscoveryEngine:
             avoid_meteora=config.avoid_meteora,
         )
         self._birdeye_sweep_idx = 0
+        self._coiled_sweep_idx = 0
         self._jup_cat_idx = 0
+        self._gecko_sweep_idx = 0
         self._runner_og_searched: dict[str, float] = {}
 
     async def close(self) -> None:
@@ -83,6 +85,8 @@ class DiscoveryEngine:
         existing >=90m tokens matching `keyword`, ranked oldest-first (`og_rank = 1..N`),
         enrolling every valid sub-$22k dormant/waking OG into the 48h watchlist.
         """
+        if not self._cfg.revival_mode:
+            return 0
         now = now_ts if now_ts is not None else time.time()
         min_holders = (
             self._cfg.sniper_min_canonical_og_holders if self._cfg.sniper_mode else 0
@@ -150,13 +154,19 @@ class DiscoveryEngine:
     async def _process_snapshots(
         self, snapshots: list[TokenSnapshot], source_tag: str, now_ts: float
     ) -> int:
-        # Evaluate highest net-inflow & earliest-MCap candidates first so the #1 OG
-        # claims any catalyst keyword slot ahead of weaker/higher-MCap copycats.
-        ordered = sorted(
-            snapshots,
-            key=lambda s: (s.buy_vol_5m - s.sell_vol_5m, -s.mcap),
-            reverse=True,
-        )
+        # Evaluate highest net-inflow candidates first.
+        if not self._cfg.revival_mode:
+            ordered = sorted(
+                snapshots,
+                key=lambda s: (s.net_buy_1h, s.buy_vol_5m - s.sell_vol_5m),
+                reverse=True,
+            )
+        else:
+            ordered = sorted(
+                snapshots,
+                key=lambda s: (s.buy_vol_5m - s.sell_vol_5m, -s.mcap),
+                reverse=True,
+            )
         enrolled = 0
         prev_alerts = self._watcher.alerts_dispatched_count
         for snap in ordered:
@@ -184,6 +194,7 @@ class DiscoveryEngine:
                 age_minutes=verdict.age_minutes,
                 source_tag=source_tag,
                 is_proactive_dormant=False,
+                is_coiled_candidate=verdict.is_coiled_candidate,
                 now_ts=eval_ts,
             ):
                 enrolled += 1
@@ -193,24 +204,88 @@ class DiscoveryEngine:
         if not self._birdeye.enabled:
             return 0
 
+        if not self._cfg.revival_mode:
+            bucket = "screener"
+            idx = self._birdeye_sweep_idx % 4
+            self._birdeye_sweep_idx += 1
+            age_cutoff = int(time.time() - self._cfg.min_token_age_minutes * 60.0)
+            if idx == 0:
+                sort_by = "volume_1h_usd"
+                min_mc = self._cfg.min_market_cap_usd
+                max_mc = min(40000.0, self._cfg.coiled_ingest_max_mcap_usd)
+                min_liq = min(500.0, self._cfg.min_liquidity_usd)
+                max_listing_ts: int | None = age_cutoff
+            elif idx == 1:
+                sort_by = "volume_1h_usd"
+                min_mc = max(self._cfg.min_market_cap_usd, 30000.0)
+                max_mc = self._cfg.coiled_ingest_max_mcap_usd
+                min_liq = self._cfg.coiled_min_graduated_liquidity_usd
+                max_listing_ts = age_cutoff
+            elif idx == 2:
+                sort_by = "volume_5m_usd"
+                min_mc = self._cfg.min_market_cap_usd
+                max_mc = min(120000.0, self._cfg.coiled_ingest_max_mcap_usd)
+                min_liq = min(500.0, self._cfg.min_liquidity_usd)
+                max_listing_ts = age_cutoff
+            else:
+                sort_by = "volume_1h_usd"
+                min_mc = self._cfg.min_market_cap_usd
+                max_mc = self._cfg.coiled_ingest_max_mcap_usd
+                min_liq = min(500.0, self._cfg.min_liquidity_usd)
+                max_listing_ts = None
+
+            mints = await self._birdeye.list_microcap_candidates(
+                min_mcap=min_mc,
+                max_mcap=max_mc,
+                min_liquidity=min_liq,
+                sort_by=sort_by,
+                limit=100,
+                bucket=bucket,
+                max_recent_listing_time=max_listing_ts,
+            )
+            return await self.ingest_mints(mints, source_tag=f"birdeye_{bucket}:{sort_by}")
+
         turbo = self._catalyst.is_turbo_active() and await self._birdeye.can_turbo_sweep()
         bucket = "turbo" if turbo else "screener"
-        idx = self._birdeye_sweep_idx % 4
+        cycle_len = 6 if self._cfg.coiled_mode else 4
+        idx = self._birdeye_sweep_idx % cycle_len
         self._birdeye_sweep_idx += 1
 
-        sort_by = "trade_5m_count" if idx == 1 else "volume_5m_usd"
-        # Filter out <90m launches server-side on 3 of 4 sweeps (reaching ~$50 5m wakeups),
-        # while leaving every 4th sweep unfiltered to catch ancient `recent_listing_time=null` OGs.
-        max_listing_ts = (
-            None
-            if idx == 3
-            else int(time.time() - self._cfg.min_token_age_minutes * 60.0)
-        )
+        if idx == 5 and self._cfg.coiled_mode:
+            # Dedicated 1h absorption sweep (0 extra daily CUs: shares the same 95s cruise timer).
+            # Alternates $1.8k-$50k and $20k-$250k MCap bands so $200k pools never crowd out
+            # sub-$30k coiled bases inside Birdeye's 100-item page.
+            coiled_band = self._coiled_sweep_idx % 2
+            self._coiled_sweep_idx += 1
+            sort_by = "volume_1h_usd"
+            if coiled_band == 0:
+                min_mc = max(self._cfg.min_market_cap_usd, 20000.0)
+                max_mc = self._cfg.coiled_ingest_max_mcap_usd
+                min_liq = self._cfg.coiled_min_graduated_liquidity_usd
+            else:
+                min_mc = self._cfg.min_market_cap_usd
+                max_mc = min(50000.0, self._cfg.coiled_ingest_max_mcap_usd)
+                min_liq = min(500.0, self._cfg.min_liquidity_usd)
+            max_listing_ts = int(
+                time.time() - self._cfg.min_token_age_minutes * 60.0
+            )
+        else:
+            sort_by = "trade_5m_count" if idx == 1 else "volume_5m_usd"
+            min_mc = self._cfg.min_market_cap_usd
+            max_mc = self._cfg.ingest_max_market_cap_usd
+            min_liq = min(500.0, self._cfg.min_liquidity_usd)
+            # Filter out <90m launches server-side on sweeps 0, 1, 2, 4 (reaching ~$50 5m wakeups),
+            # while leaving idx == 3 unfiltered to catch ancient `recent_listing_time=null` OGs.
+            max_listing_ts = (
+                None
+                if idx == 3
+                else int(time.time() - self._cfg.min_token_age_minutes * 60.0)
+            )
 
         mints = await self._birdeye.list_microcap_candidates(
-            min_mcap=self._cfg.min_market_cap_usd,
-            max_mcap=self._cfg.ingest_max_market_cap_usd,
-            min_liquidity=min(500.0, self._cfg.min_liquidity_usd),
+            min_mcap=min_mc,
+            max_mcap=max_mc,
+            min_liquidity=min_liq,
             sort_by=sort_by,
             limit=100,
             bucket=bucket,
@@ -220,21 +295,50 @@ class DiscoveryEngine:
 
     async def run_aux_zero_cu_sweep_once(self) -> int:
         now = time.time()
-        categories = ("toporganicscore", "toptrending", "toptraded")
-        cat = categories[self._jup_cat_idx % len(categories)]
+        if not self._cfg.revival_mode:
+            cat_rotations: tuple[tuple[str, str], ...] = (
+                ("toporganicscore", "1h"),
+                ("toporganicscore", "5m"),
+                ("toptrending", "5m"),
+                ("toptraded", "1h"),
+            )
+        elif self._cfg.coiled_mode:
+            cat_rotations = (
+                ("toporganicscore", "5m"),
+                ("toptrending", "5m"),
+                ("toptraded", "5m"),
+                ("toporganicscore", "1h"),
+            )
+        else:
+            cat_rotations = (
+                ("toporganicscore", "5m"),
+                ("toptrending", "5m"),
+                ("toptraded", "5m"),
+            )
+        cat, interval = cat_rotations[self._jup_cat_idx % len(cat_rotations)]
         self._jup_cat_idx += 1
 
-        snaps = await self._jupiter.get_category_5m(category=cat, limit=100)
-        enrolled = await self._process_snapshots(snaps, f"jup_{cat}_5m", now)
+        snaps = await self._jupiter.get_category(
+            category=cat, interval=interval, limit=100
+        )
+        enrolled = await self._process_snapshots(snaps, f"jup_{cat}_{interval}", now)
 
-        # Runner-Triggered OG Hunt: if a $100k+ coin is breaking out hard (+25% 5m, >=$25k 5m vol),
-        # proactively hunt & watch its dormant sub-$20k OGs even before 4 slop copies deploy!
-        enrolled += await self._hunt_ogs_for_breakout_runner(snaps, now)
+        if self._cfg.revival_mode:
+            # Runner-Triggered OG Hunt: if a $100k+ coin is breaking out hard (+25% 5m, >=$25k 5m vol),
+            # proactively hunt & watch its dormant sub-$20k OGs even before 4 slop copies deploy!
+            enrolled += await self._hunt_ogs_for_breakout_runner(snaps, now)
 
-        # Supplement with GeckoTerminal 5m Solana pools (free public endpoint)
-        gecko_mints = await self._fetch_gecko_5m_mints()
+        # Supplement with GeckoTerminal 5m/1h Solana pools (free public endpoint)
+        if not self._cfg.revival_mode:
+            gecko_dur = "1h" if (self._gecko_sweep_idx % 2) == 0 else "5m"
+        elif self._cfg.coiled_mode and (self._gecko_sweep_idx % 3) == 2:
+            gecko_dur = "1h"
+        else:
+            gecko_dur = "5m"
+        self._gecko_sweep_idx += 1
+        gecko_mints = await self._fetch_gecko_5m_mints(duration=gecko_dur)
         if gecko_mints:
-            enrolled += await self.ingest_mints(gecko_mints, "gecko_5m")
+            enrolled += await self.ingest_mints(gecko_mints, f"gecko_{gecko_dur}")
         return enrolled
 
     async def _hunt_ogs_for_breakout_runner(
@@ -262,12 +366,17 @@ class DiscoveryEngine:
             )
         return 0
 
-    async def _fetch_gecko_5m_mints(self) -> list[str]:
+    async def _fetch_gecko_5m_mints(self, duration: str = "5m") -> list[str]:
+        max_fdv = (
+            self._cfg.coiled_ingest_max_mcap_usd
+            if (self._cfg.coiled_mode or self._cfg.stealth_mode)
+            else self._cfg.ingest_max_market_cap_usd
+        )
         async with self._gecko_gate.acquire():
             try:
                 resp = await self._http.get(
                     self.GECKO_TRENDING_URL,
-                    params={"duration": "5m", "page": 1},
+                    params={"duration": duration, "page": 1},
                     headers={"Accept": "application/json;version=20230302"},
                 )
                 if resp.status_code != 200:
@@ -286,7 +395,7 @@ class DiscoveryEngine:
             if fdv_raw is not None:
                 try:
                     fdv = float(fdv_raw)
-                    if fdv > self._cfg.ingest_max_market_cap_usd or fdv < self._cfg.min_market_cap_usd:
+                    if fdv > max_fdv or fdv < self._cfg.min_market_cap_usd:
                         continue
                 except (TypeError, ValueError):
                     pass

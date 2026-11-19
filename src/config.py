@@ -97,6 +97,9 @@ class ScannerConfig(BaseModel):
     catalyst_alert_window_sec: float = 1800.0
     catalyst_max_alerts_per_window: int = 1
 
+    # Flatline Revival Mode (active alongside Two-Stage Accumulation)
+    revival_mode: bool = True
+
     # Sniper Quality-Over-Quantity Mode (Stage 2 live dispatch filter; suppressed Stage 1
     # wakeups are still logged to SQLite with dispatched=0 for counterfactual ROI analysis)
     sniper_mode: bool = True
@@ -160,15 +163,103 @@ class ScannerConfig(BaseModel):
     sniper_tape_buyer_poll_cooldown_sec: float = 20.0
     sniper_tape_buyer_min_buy_vol_usd: float = 600.0
 
+    # Coiled Breakout Mode ([COILED BREAKOUT] — Accumulation Base -> 5m Expansion up to $250k)
+    coiled_mode: bool = True
+    coiled_ingest_max_mcap_usd: float = 250000.0
+    coiled_max_mcap_graduated_usd: float = 250000.0
+    coiled_armed_max_mcap_graduated_usd: float = 300000.0
+    coiled_watch_evict_mcap_usd: float = 310000.0
+    coiled_max_mcap_curve_usd: float = 35000.0
+    coiled_armed_max_mcap_curve_usd: float = 45000.0
+    coiled_min_graduated_liquidity_usd: float = 4500.0
+    coiled_min_graduated_liq_mcap_ratio: float = 0.08
+    coiled_max_graduated_liq_floor_usd: float = 18000.0
+    coiled_min_prior_55m_vol_usd: float = 350.0
+    coiled_prefilter_min_buy_vol_1h_usd: float = 900.0
+    coiled_prefilter_buy_1h_mcap_ratio: float = 0.035
+    coiled_prefilter_min_net_inflow_1h_usd: float = 400.0
+    coiled_prefilter_net_1h_mcap_ratio: float = 0.015
+    coiled_prefilter_min_buy_skew_1h: float = 0.58
+    coiled_prefilter_min_buyers_1h: int = 4
+    coiled_prefilter_max_1h_change_pct: float = 65.0
+    coiled_prefilter_min_1h_change_pct: float = -12.0
+    coiled_min_prior_55m_buy_usd: float = 600.0
+    coiled_prior_55m_buy_mcap_ratio: float = 0.025
+    coiled_min_net_inflow_1h_usd: float = 900.0
+    coiled_net_1h_mcap_ratio: float = 0.030
+    coiled_min_buy_skew_1h: float = 0.62
+    coiled_min_buyers_1h: int = 6
+    coiled_mid_buyers_1h: int = 9
+    coiled_high_buyers_1h: int = 12
+    coiled_min_pre_pop_55m_change_pct: float = -10.0
+    coiled_max_pre_pop_55m_change_pct: float = 45.0
+    coiled_min_price_change_5m_pct: float = 10.0
+    coiled_deep_amm_min_price_change_5m_pct: float = 8.0
+    coiled_max_price_change_5m_pct: float = 95.0
+    coiled_curve_max_price_change_5m_pct: float = 50.0
+    coiled_curve_max_price_change_1h_pct: float = 85.0
+    coiled_min_vol_accel_ratio: float = 1.6
+    coiled_min_buy_vol_5m_usd: float = 750.0
+    coiled_buy_5m_mcap_ratio: float = 0.018
+    coiled_mid_min_buy_vol_5m_usd: float = 1100.0
+    coiled_mid_buy_5m_mcap_ratio: float = 0.025
+    coiled_min_net_inflow_5m_usd: float = 450.0
+    coiled_net_5m_mcap_ratio: float = 0.010
+    coiled_min_buyers_5m: int = 4
+    coiled_mid_buyers_5m: int = 6
+    coiled_high_buyers_5m: int = 10
+    coiled_min_buy_skew_5m: float = 0.70
+    coiled_min_retention_ratio: float = 0.65
+    coiled_max_single_wallet_share: float = 0.60
+    coiled_min_tape_span_seconds: float = 720.0
+    coiled_tape_poll_cooldown_sec: float = 45.0
+    coiled_min_alert_score: float = 64.0
+    coiled_max_alert_score: float = 80.9
+
+    # Pre-Breakout Stealth Accumulation Mode (🧲 [STEALTH ACCUMULATION] — Quiet Floor Absorption)
+    stealth_mode: bool = True
+    stealth_max_mcap_graduated_usd: float = 250000.0
+    stealth_max_mcap_curve_usd: float = 25000.0
+    stealth_min_curve_holders: int = 60
+    stealth_min_price_change_5m_pct: float = -5.0
+    stealth_min_price_change_1h_pct: float = -8.0
+    stealth_max_price_change_1h_pct: float = 25.0
+    stealth_max_price_change_24h_pct: float = 120.0
+    stealth_min_price_change_6h_pct: float = -45.0
+    stealth_min_buy_vol_1h_usd: float = 1400.0
+    stealth_buy_1h_mcap_ratio: float = 0.045
+    stealth_min_net_inflow_1h_usd: float = 950.0
+    stealth_net_1h_mcap_ratio: float = 0.035
+    stealth_min_prior_55m_buy_usd: float = 900.0
+    stealth_prior_55m_buy_mcap_ratio: float = 0.030
+    stealth_min_buy_skew_1h: float = 0.66
+    stealth_min_live_buy_vol_5m_usd: float = 120.0
+    stealth_live_buy_5m_mcap_ratio: float = 0.004
+    stealth_min_buy_skew_5m: float = 0.58
+    stealth_min_organic_vol_ratio_1h: float = 0.50
+    stealth_min_buyers_1h: int = 8
+    stealth_mid_buyers_1h: int = 11
+    stealth_high_buyers_1h: int = 15
+    stealth_min_retention_ratio: float = 0.72
+    stealth_max_single_wallet_share: float = 0.55
+    stealth_min_active_5m_buckets: int = 3
+    stealth_min_tape_span_seconds: float = 1080.0
+    stealth_max_off_15m_high_pct: float = 15.0
+    stealth_tape_poll_cooldown_sec: float = 60.0
+    stealth_confirm_hold_seconds: float = 180.0
+    stealth_confirm_hold_min_ratio: float = 0.96
+    stealth_min_alert_score: float = 65.0
+    stealth_max_alert_score: float = 84.9
+
     # Rate limits & Birdeye Lite CU governor (2.40M / 30d < 2.50M cap)
     jupiter_max_rps: float = 7.0
     jupiter_concurrency: int = 4
     birdeye_max_rps: float = 8.0
     birdeye_concurrency: int = 3
     birdeye_daily_cu_budget: int = 80000
-    birdeye_screener_daily_cu: int = 48000
+    birdeye_screener_daily_cu: int = 42000
     birdeye_turbo_daily_cu: int = 4000
-    birdeye_txs_daily_cu: int = 28000
+    birdeye_txs_daily_cu: int = 34000
     birdeye_cruise_interval_sec: float = 95.0
     birdeye_turbo_interval_sec: float = 45.0
     birdeye_turbo_duration_sec: float = 50.0
@@ -264,6 +355,7 @@ class ScannerConfig(BaseModel):
             catalyst_alert_short_cooldown_sec=_env_float("CATALYST_ALERT_SHORT_COOLDOWN_SEC", 300.0),
             catalyst_alert_window_sec=_env_float("CATALYST_ALERT_WINDOW_SEC", 1800.0),
             catalyst_max_alerts_per_window=_env_int("CATALYST_MAX_ALERTS_PER_WINDOW", 1),
+            revival_mode=_env_bool("REVIVAL_MODE", True),
             sniper_mode=_env_bool("SNIPER_MODE", True),
             sniper_max_mcap_organic_usd=_env_float("SNIPER_MAX_MCAP_ORGANIC_USD", 20000.0),
             sniper_max_mcap_catalyst_usd=_env_float("SNIPER_MAX_MCAP_CATALYST_USD", 20000.0),
@@ -328,10 +420,176 @@ class ScannerConfig(BaseModel):
             sniper_tape_buyer_min_buy_vol_usd=_env_float(
                 "SNIPER_TAPE_BUYER_MIN_BUY_VOL_USD", 600.0
             ),
+            coiled_mode=_env_bool("COILED_MODE", True),
+            coiled_ingest_max_mcap_usd=_env_float("COILED_INGEST_MAX_MCAP_USD", 250000.0),
+            coiled_max_mcap_graduated_usd=_env_float("COILED_MAX_MCAP_GRADUATED_USD", 250000.0),
+            coiled_armed_max_mcap_graduated_usd=_env_float(
+                "COILED_ARMED_MAX_MCAP_GRADUATED_USD", 300000.0
+            ),
+            coiled_watch_evict_mcap_usd=_env_float("COILED_WATCH_EVICT_MCAP_USD", 310000.0),
+            coiled_max_mcap_curve_usd=_env_float("COILED_MAX_MCAP_CURVE_USD", 35000.0),
+            coiled_armed_max_mcap_curve_usd=_env_float(
+                "COILED_ARMED_MAX_MCAP_CURVE_USD", 45000.0
+            ),
+            coiled_min_graduated_liquidity_usd=_env_float(
+                "COILED_MIN_GRADUATED_LIQUIDITY_USD", 4500.0
+            ),
+            coiled_min_graduated_liq_mcap_ratio=_env_float(
+                "COILED_MIN_GRADUATED_LIQ_MCAP_RATIO", 0.08
+            ),
+            coiled_max_graduated_liq_floor_usd=_env_float(
+                "COILED_MAX_GRADUATED_LIQ_FLOOR_USD", 18000.0
+            ),
+            coiled_min_prior_55m_vol_usd=_env_float("COILED_MIN_PRIOR_55M_VOL_USD", 350.0),
+            coiled_prefilter_min_buy_vol_1h_usd=_env_float(
+                "COILED_PREFILTER_MIN_BUY_VOL_1H_USD", 900.0
+            ),
+            coiled_prefilter_buy_1h_mcap_ratio=_env_float(
+                "COILED_PREFILTER_BUY_1H_MCAP_RATIO", 0.035
+            ),
+            coiled_prefilter_min_net_inflow_1h_usd=_env_float(
+                "COILED_PREFILTER_MIN_NET_INFLOW_1H_USD", 400.0
+            ),
+            coiled_prefilter_net_1h_mcap_ratio=_env_float(
+                "COILED_PREFILTER_NET_1H_MCAP_RATIO", 0.015
+            ),
+            coiled_prefilter_min_buy_skew_1h=_env_float(
+                "COILED_PREFILTER_MIN_BUY_SKEW_1H", 0.58
+            ),
+            coiled_prefilter_min_buyers_1h=_env_int("COILED_PREFILTER_MIN_BUYERS_1H", 4),
+            coiled_prefilter_max_1h_change_pct=_env_float(
+                "COILED_PREFILTER_MAX_1H_CHANGE_PCT", 65.0
+            ),
+            coiled_prefilter_min_1h_change_pct=_env_float(
+                "COILED_PREFILTER_MIN_1H_CHANGE_PCT", -12.0
+            ),
+            coiled_min_prior_55m_buy_usd=_env_float("COILED_MIN_PRIOR_55M_BUY_USD", 600.0),
+            coiled_prior_55m_buy_mcap_ratio=_env_float(
+                "COILED_PRIOR_55M_BUY_MCAP_RATIO", 0.025
+            ),
+            coiled_min_net_inflow_1h_usd=_env_float("COILED_MIN_NET_INFLOW_1H_USD", 900.0),
+            coiled_net_1h_mcap_ratio=_env_float("COILED_NET_1H_MCAP_RATIO", 0.030),
+            coiled_min_buy_skew_1h=_env_float("COILED_MIN_BUY_SKEW_1H", 0.62),
+            coiled_min_buyers_1h=_env_int("COILED_MIN_BUYERS_1H", 6),
+            coiled_mid_buyers_1h=_env_int("COILED_MID_BUYERS_1H", 9),
+            coiled_high_buyers_1h=_env_int("COILED_HIGH_BUYERS_1H", 12),
+            coiled_min_pre_pop_55m_change_pct=_env_float(
+                "COILED_MIN_PRE_POP_55M_CHANGE_PCT", -10.0
+            ),
+            coiled_max_pre_pop_55m_change_pct=_env_float(
+                "COILED_MAX_PRE_POP_55M_CHANGE_PCT", 45.0
+            ),
+            coiled_min_price_change_5m_pct=_env_float(
+                "COILED_MIN_PRICE_CHANGE_5M_PCT", 10.0
+            ),
+            coiled_deep_amm_min_price_change_5m_pct=_env_float(
+                "COILED_DEEP_AMM_MIN_PRICE_CHANGE_5M_PCT", 8.0
+            ),
+            coiled_max_price_change_5m_pct=_env_float(
+                "COILED_MAX_PRICE_CHANGE_5M_PCT", 95.0
+            ),
+            coiled_curve_max_price_change_5m_pct=_env_float(
+                "COILED_CURVE_MAX_PRICE_CHANGE_5M_PCT", 50.0
+            ),
+            coiled_curve_max_price_change_1h_pct=_env_float(
+                "COILED_CURVE_MAX_PRICE_CHANGE_1H_PCT", 85.0
+            ),
+            coiled_min_vol_accel_ratio=_env_float("COILED_MIN_VOL_ACCEL_RATIO", 1.6),
+            coiled_min_buy_vol_5m_usd=_env_float("COILED_MIN_BUY_VOL_5M_USD", 750.0),
+            coiled_buy_5m_mcap_ratio=_env_float("COILED_BUY_5M_MCAP_RATIO", 0.018),
+            coiled_mid_min_buy_vol_5m_usd=_env_float(
+                "COILED_MID_MIN_BUY_VOL_5M_USD", 1100.0
+            ),
+            coiled_mid_buy_5m_mcap_ratio=_env_float(
+                "COILED_MID_BUY_5M_MCAP_RATIO", 0.025
+            ),
+            coiled_min_net_inflow_5m_usd=_env_float("COILED_MIN_NET_INFLOW_5M_USD", 450.0),
+            coiled_net_5m_mcap_ratio=_env_float("COILED_NET_5M_MCAP_RATIO", 0.010),
+            coiled_min_buyers_5m=_env_int("COILED_MIN_BUYERS_5M", 4),
+            coiled_mid_buyers_5m=_env_int("COILED_MID_BUYERS_5M", 6),
+            coiled_high_buyers_5m=_env_int("COILED_HIGH_BUYERS_5M", 10),
+            coiled_min_buy_skew_5m=_env_float("COILED_MIN_BUY_SKEW_5M", 0.70),
+            coiled_min_retention_ratio=_env_float("COILED_MIN_RETENTION_RATIO", 0.65),
+            coiled_max_single_wallet_share=_env_float("COILED_MAX_SINGLE_WALLET_SHARE", 0.60),
+            coiled_min_tape_span_seconds=_env_float("COILED_MIN_TAPE_SPAN_SECONDS", 720.0),
+            coiled_tape_poll_cooldown_sec=_env_float(
+                "COILED_TAPE_POLL_COOLDOWN_SEC", 45.0
+            ),
+            coiled_min_alert_score=_env_float("COILED_MIN_ALERT_SCORE", 64.0),
+            coiled_max_alert_score=_env_float("COILED_MAX_ALERT_SCORE", 80.9),
+            stealth_mode=_env_bool("STEALTH_MODE", True),
+            stealth_max_mcap_graduated_usd=_env_float(
+                "STEALTH_MAX_MCAP_GRADUATED_USD", 250000.0
+            ),
+            stealth_max_mcap_curve_usd=_env_float("STEALTH_MAX_MCAP_CURVE_USD", 25000.0),
+            stealth_min_curve_holders=_env_int("STEALTH_MIN_CURVE_HOLDERS", 60),
+            stealth_min_price_change_5m_pct=_env_float(
+                "STEALTH_MIN_PRICE_CHANGE_5M_PCT", -5.0
+            ),
+            stealth_min_price_change_1h_pct=_env_float(
+                "STEALTH_MIN_PRICE_CHANGE_1H_PCT", -8.0
+            ),
+            stealth_max_price_change_1h_pct=_env_float(
+                "STEALTH_MAX_PRICE_CHANGE_1H_PCT", 25.0
+            ),
+            stealth_max_price_change_24h_pct=_env_float(
+                "STEALTH_MAX_PRICE_CHANGE_24H_PCT", 120.0
+            ),
+            stealth_min_price_change_6h_pct=_env_float(
+                "STEALTH_MIN_PRICE_CHANGE_6H_PCT", -45.0
+            ),
+            stealth_min_buy_vol_1h_usd=_env_float("STEALTH_MIN_BUY_VOL_1H_USD", 1400.0),
+            stealth_buy_1h_mcap_ratio=_env_float("STEALTH_BUY_1H_MCAP_RATIO", 0.045),
+            stealth_min_net_inflow_1h_usd=_env_float(
+                "STEALTH_MIN_NET_INFLOW_1H_USD", 950.0
+            ),
+            stealth_net_1h_mcap_ratio=_env_float("STEALTH_NET_1H_MCAP_RATIO", 0.035),
+            stealth_min_prior_55m_buy_usd=_env_float(
+                "STEALTH_MIN_PRIOR_55M_BUY_USD", 900.0
+            ),
+            stealth_prior_55m_buy_mcap_ratio=_env_float(
+                "STEALTH_PRIOR_55M_BUY_MCAP_RATIO", 0.030
+            ),
+            stealth_min_buy_skew_1h=_env_float("STEALTH_MIN_BUY_SKEW_1H", 0.66),
+            stealth_min_live_buy_vol_5m_usd=_env_float(
+                "STEALTH_MIN_LIVE_BUY_VOL_5M_USD", 120.0
+            ),
+            stealth_live_buy_5m_mcap_ratio=_env_float(
+                "STEALTH_LIVE_BUY_5M_MCAP_RATIO", 0.004
+            ),
+            stealth_min_buy_skew_5m=_env_float("STEALTH_MIN_BUY_SKEW_5M", 0.58),
+            stealth_min_organic_vol_ratio_1h=_env_float(
+                "STEALTH_MIN_ORGANIC_VOL_RATIO_1H", 0.50
+            ),
+            stealth_min_buyers_1h=_env_int("STEALTH_MIN_BUYERS_1H", 8),
+            stealth_mid_buyers_1h=_env_int("STEALTH_MID_BUYERS_1H", 11),
+            stealth_high_buyers_1h=_env_int("STEALTH_HIGH_BUYERS_1H", 15),
+            stealth_min_retention_ratio=_env_float("STEALTH_MIN_RETENTION_RATIO", 0.72),
+            stealth_max_single_wallet_share=_env_float(
+                "STEALTH_MAX_SINGLE_WALLET_SHARE", 0.55
+            ),
+            stealth_min_active_5m_buckets=_env_int("STEALTH_MIN_ACTIVE_5M_BUCKETS", 3),
+            stealth_min_tape_span_seconds=_env_float(
+                "STEALTH_MIN_TAPE_SPAN_SECONDS", 1080.0
+            ),
+            stealth_max_off_15m_high_pct=_env_float(
+                "STEALTH_MAX_OFF_15M_HIGH_PCT", 15.0
+            ),
+            stealth_tape_poll_cooldown_sec=_env_float(
+                "STEALTH_TAPE_POLL_COOLDOWN_SEC", 60.0
+            ),
+            stealth_confirm_hold_seconds=_env_float(
+                "STEALTH_CONFIRM_HOLD_SECONDS", 180.0
+            ),
+            stealth_confirm_hold_min_ratio=_env_float(
+                "STEALTH_CONFIRM_HOLD_MIN_RATIO", 0.96
+            ),
+            stealth_min_alert_score=_env_float("STEALTH_MIN_ALERT_SCORE", 65.0),
+            stealth_max_alert_score=_env_float("STEALTH_MAX_ALERT_SCORE", 84.9),
             birdeye_daily_cu_budget=_env_int("BIRDEYE_DAILY_CU_BUDGET", 80000),
-            birdeye_screener_daily_cu=_env_int("BIRDEYE_SCREENER_DAILY_CU", 48000),
+            birdeye_screener_daily_cu=_env_int("BIRDEYE_SCREENER_DAILY_CU", 42000),
             birdeye_turbo_daily_cu=_env_int("BIRDEYE_TURBO_DAILY_CU", 4000),
-            birdeye_txs_daily_cu=_env_int("BIRDEYE_TXS_DAILY_CU", 28000),
+            birdeye_txs_daily_cu=_env_int("BIRDEYE_TXS_DAILY_CU", 34000),
             birdeye_cruise_interval_sec=_env_float("BIRDEYE_CRUISE_INTERVAL_SEC", 95.0),
             birdeye_turbo_interval_sec=_env_float("BIRDEYE_TURBO_INTERVAL_SEC", 45.0),
             birdeye_turbo_duration_sec=_env_float("BIRDEYE_TURBO_DURATION_SEC", 50.0),

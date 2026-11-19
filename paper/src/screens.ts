@@ -289,6 +289,7 @@ export interface CardPanel {
   /** A switch the owner pressed that the ledger has not reached yet. */
   pendingMode: Mode | null;
   closeReason: string | null;
+  lane?: string | null;
 }
 
 function ladderSpan(mode: Mode): string {
@@ -333,7 +334,15 @@ export function positionCard(card: CardPanel): { text: string; keyboard: InlineK
     ['Call', `${price(state.callPrice)} · ${card.entryMcap !== null ? usd(card.entryMcap) : DASH}`],
   ]);
   const sold = state.base > 0 ? 1 - state.live / state.base : 0;
-  const lines = [`${head} · Solana · PAPER #${card.id}`, market];
+  const laneBadge =
+    card.lane === 'stealth accumulation'
+      ? ' · 🧲 Stealth'
+      : card.lane === 'coiled breakout'
+        ? ' · 🏺 Coiled'
+        : card.lane === 'strong organic' || card.lane === 'high conviction'
+          ? ' · 🏺 Revival'
+          : '';
+  const lines = [`${head} · Solana · PAPER #${card.id}${laneBadge}`, market];
   if (!state.closed && state.live > 0) {
     const pnl = card.figures;
     lines.push(kvBlock([

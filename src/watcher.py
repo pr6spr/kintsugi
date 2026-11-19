@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from typing import Any, Awaitable, Callable
 import httpx
@@ -10,9 +11,21 @@ from src.clients.birdeye import BirdeyeClient
 from src.clients.jupiter import JupiterClient
 from src.clients.rpc_fallback import SolanaRpcFallback
 from src.config import ScannerConfig
-from src.models import SilenceAuditResult, SwapEvent, TokenSnapshot, WatchedCandidate
+from src.models import (
+    CoiledTapeResult,
+    SilenceAuditResult,
+    SwapEvent,
+    TokenSnapshot,
+    WatchedCandidate,
+)
+from src.prefilter import evaluate_coiled_prefilter, required_coiled_graduated_liquidity
 from src.rate_limit import AsyncRateGate
+from src.scoring.coiled_score import (
+    compute_coiled_breakout_score,
+    compute_pre_pop_55m_change_pct,
+)
 from src.scoring.revival_score import RevivalScoreBreakdown, compute_revival_score
+from src.scoring.stealth_score import compute_stealth_accumulation_score
 from src.state import StateStore
 
 logger = logging.getLogger(__name__)
@@ -362,7 +375,13 @@ class RevivalWatcher:
         restored.sort(key=lambda c: (1 if c.catalyst_echo else 0, c.enrolled_at), reverse=True)
         max_og = self._cfg.sniper_max_catalyst_og_rank if self._cfg.sniper_mode else 0
         for wc in restored:
-            if max_og > 0 and wc.catalyst_echo and wc.og_rank is not None and wc.og_rank > max_og:
+            if (
+                self._cfg.revival_mode
+                and max_og > 0
+                and wc.catalyst_echo
+                and wc.og_rank is not None
+                and wc.og_rank > max_og
+            ):
                 await self._store.remove_watched_candidate(wc.mint)
                 continue
             ttl = (
@@ -555,12 +574,332 @@ class RevivalWatcher:
 
         return None
 
+    async def verify_coiled_absorption_tape(
+        self,
+        snap: TokenSnapshot,
+        now_ts: float,
+    ) -> CoiledTapeResult:
+        """
+        10-CU wallet-level swap-tape audit for Coiled Breakout candidates:
+          1) Requires distinct net-accumulating wallets (`buyers - sellers`) holding meaningful USD.
+          2) Enforces Cohort Retention Ratio >= 65% (blocks wash-bot / bump-bot churn).
+          3) Enforces Single-Whale Share <= 60% (blocks single-insider TWAP spoofing).
+          4) Enforces Anti-Sybil Clip Variance (CV >= 0.08 across >=6 buyers; blocks bundle splitters).
+          5) Enforces >=12m buy time dispersion unless rapid breakout saturated 50 swaps AND
+             Jupiter's 1h-5m delta already proves sustained prior-55m net absorption.
+        """
+        req_wallets = 5 if snap.mcap <= 25000.0 else (7 if snap.mcap <= 75000.0 else 8)
+        if not self._birdeye.enabled or not await self._birdeye.can_fetch_txs():
+            org_ratio = snap.buy_organic_vol_1h / max(1.0, snap.buy_vol_1h)
+            eff_1h = max(snap.num_organic_buyers_1h, snap.num_net_buyers_1h)
+            if eff_1h >= req_wallets and (org_ratio >= 0.55 or snap.num_organic_buyers_1h >= req_wallets):
+                return CoiledTapeResult(
+                    passed=True,
+                    reason="inferred_jupiter_1h_organic_absorption",
+                    accum_wallets=eff_1h,
+                    retention_ratio=max(self._cfg.coiled_min_retention_ratio, min(0.90, snap.buy_skew_1h)),
+                )
+            return CoiledTapeResult(False, "tape_unavailable")
+
+        swaps, ok = await self._birdeye.get_recent_swaps(snap.mint, limit=50)
+        if not ok or not swaps:
+            return CoiledTapeResult(False, "tape_unavailable")
+
+        min_swap_usd = max(5.0, self._cfg.min_meaningful_swap_usd)
+        cutoff_1h = now_ts - 3600.0
+        recent_1h = [
+            s
+            for s in swaps
+            if cutoff_1h <= s.timestamp <= (now_ts + 30.0) and s.volume_usd >= min_swap_usd
+        ]
+        if not recent_1h:
+            return CoiledTapeResult(False, "insufficient_accum_wallets")
+
+        bought_by_owner: dict[str, float] = {}
+        net_by_owner: dict[str, float] = {}
+        buy_times: list[float] = []
+        for s in recent_1h:
+            if s.side == "buy":
+                buy_times.append(s.timestamp)
+            if not s.owner:
+                continue
+            if s.side == "buy":
+                bought_by_owner[s.owner] = bought_by_owner.get(s.owner, 0.0) + s.volume_usd
+                net_by_owner[s.owner] = net_by_owner.get(s.owner, 0.0) + s.volume_usd
+            elif s.side == "sell":
+                net_by_owner[s.owner] = net_by_owner.get(s.owner, 0.0) - s.volume_usd
+
+        min_wallet_net = 15.0 if snap.mcap <= 35000.0 else 35.0
+        accum_owners = {
+            w: net
+            for w, net in net_by_owner.items()
+            if bought_by_owner.get(w, 0.0) >= min_wallet_net and net >= min_wallet_net
+        }
+
+        page_saturated = len(swaps) >= 35
+        eff_req_wallets = max(4, req_wallets - 1) if page_saturated else req_wallets
+        if len(accum_owners) < eff_req_wallets:
+            return CoiledTapeResult(
+                False,
+                "insufficient_accum_wallets",
+                accum_wallets=len(accum_owners),
+            )
+
+        gross_owned_buy_usd = sum(bought_by_owner.values())
+        retained_net_usd = sum(accum_owners.values())
+        retention_ratio = retained_net_usd / max(1.0, gross_owned_buy_usd)
+        if retention_ratio < self._cfg.coiled_min_retention_ratio:
+            return CoiledTapeResult(
+                False,
+                "wash_bot_absorption_churn",
+                accum_wallets=len(accum_owners),
+                retention_ratio=retention_ratio,
+            )
+
+        top_wallet_share = max(accum_owners.values()) / max(1.0, retained_net_usd)
+        if top_wallet_share > self._cfg.coiled_max_single_wallet_share:
+            return CoiledTapeResult(
+                False,
+                "single_whale_concentration",
+                accum_wallets=len(accum_owners),
+                retention_ratio=retention_ratio,
+                top_wallet_share=top_wallet_share,
+            )
+
+        wallet_buy_totals = [bought_by_owner[w] for w in accum_owners]
+        if len(wallet_buy_totals) >= 6:
+            mean_clip = sum(wallet_buy_totals) / len(wallet_buy_totals)
+            if mean_clip > 0.0:
+                var_clip = sum((x - mean_clip) ** 2 for x in wallet_buy_totals) / len(wallet_buy_totals)
+                cv = math.sqrt(var_clip) / mean_clip
+                if cv < 0.08:
+                    return CoiledTapeResult(
+                        False,
+                        "sybil_splitter_clips",
+                        accum_wallets=len(accum_owners),
+                        retention_ratio=retention_ratio,
+                        top_wallet_share=top_wallet_share,
+                    )
+
+        span_sec = (max(buy_times) - min(buy_times)) if len(buy_times) >= 2 else 0.0
+        prior_55m_buy = max(0.0, snap.buy_vol_1h - snap.buy_vol_5m)
+        prior_55m_net = snap.net_buy_1h - (snap.buy_vol_5m - snap.sell_vol_5m)
+        eff_1h = max(snap.num_organic_buyers_1h, snap.num_net_buyers_1h)
+        eff_5m = max(snap.num_organic_buyers_5m, snap.num_net_buyers_5m)
+        prior_55m_buyers = max(0, eff_1h - eff_5m)
+        req_prior_buy = max(
+            self._cfg.coiled_min_prior_55m_buy_usd,
+            self._cfg.coiled_prior_55m_buy_mcap_ratio * snap.mcap,
+        )
+        jup_proves_prior_span = (
+            page_saturated
+            and prior_55m_buy >= req_prior_buy
+            and (prior_55m_net >= 300.0 or prior_55m_buyers >= 8)
+        )
+        if span_sec < self._cfg.coiled_min_tape_span_seconds and not jup_proves_prior_span:
+            return CoiledTapeResult(
+                False,
+                "single_spike_not_coiled",
+                accum_wallets=len(accum_owners),
+                retention_ratio=retention_ratio,
+                top_wallet_share=top_wallet_share,
+                span_seconds=span_sec,
+            )
+
+        return CoiledTapeResult(
+            passed=True,
+            reason="verified_coiled_absorption",
+            accum_wallets=len(accum_owners),
+            retention_ratio=retention_ratio,
+            top_wallet_share=top_wallet_share,
+            span_seconds=span_sec,
+        )
+
+    async def verify_stealth_accumulation_tape(
+        self,
+        snap: TokenSnapshot,
+        now_ts: float,
+    ) -> CoiledTapeResult:
+        """
+        10-CU wallet-level swap-tape audit for Pre-Breakout Stealth Accumulation (`🧲 [STEALTH ACCUMULATION]`):
+          1) Rejects post-wick fades (`post_wick_dump`: >15% below 15m swap high).
+          2) Requires >=6 / >=8 / >=10 distinct net-accumulating wallets (`buyers - sellers`).
+          3) Enforces Cohort Retention Ratio >= 72% (blocks wash/volume-bot churn).
+          4) Enforces Single-Whale Share <= 55% (blocks single-wallet TWAP spoofing).
+          5) Enforces Anti-Sybil Clip Variance (CV >= 0.10 across >=6 wallets).
+          6) Enforces >=3 distinct 5m buy buckets spanning >=18m (1080s), unless >=35 swaps
+             saturated the page AND Jupiter's prior-55m delta proves >=10 prior buyers.
+        """
+        req_wallets = 6 if snap.mcap <= 25000.0 else (8 if snap.mcap <= 75000.0 else 10)
+        prior_55m_buy = max(0.0, snap.buy_vol_1h - snap.buy_vol_5m)
+        req_prior_buy = max(
+            self._cfg.stealth_min_prior_55m_buy_usd,
+            self._cfg.stealth_prior_55m_buy_mcap_ratio * snap.mcap,
+        )
+        if not self._birdeye.enabled or not await self._birdeye.can_fetch_txs():
+            org_ratio = snap.buy_organic_vol_1h / max(1.0, snap.buy_vol_1h)
+            eff_1h = max(snap.num_organic_buyers_1h, snap.num_net_buyers_1h)
+            if (
+                eff_1h >= req_wallets
+                and prior_55m_buy >= req_prior_buy
+                and (org_ratio >= 0.60 or snap.num_organic_buyers_1h >= req_wallets)
+            ):
+                return CoiledTapeResult(
+                    passed=True,
+                    reason="inferred_jupiter_1h_stealth_absorption",
+                    accum_wallets=eff_1h,
+                    retention_ratio=max(
+                        self._cfg.stealth_min_retention_ratio, min(0.90, snap.buy_skew_1h)
+                    ),
+                    active_5m_buckets=self._cfg.stealth_min_active_5m_buckets,
+                )
+            return CoiledTapeResult(False, "tape_unavailable")
+
+        swaps, ok = await self._birdeye.get_recent_swaps(snap.mint, limit=50)
+        if not ok or not swaps:
+            return CoiledTapeResult(False, "tape_unavailable")
+
+        min_px_vol = max(10.0, self._cfg.min_meaningful_swap_usd)
+        if snap.usd_price > 0.0 and self._cfg.stealth_max_off_15m_high_pct > 0.0:
+            cutoff_15m = now_ts - 900.0
+            priced_15m = [
+                s.price_usd
+                for s in swaps
+                if cutoff_15m <= s.timestamp <= (now_ts + 30.0)
+                and s.volume_usd >= min_px_vol
+                and s.price_usd > 0.0
+            ]
+            if priced_15m:
+                max_px_15m = max(priced_15m)
+                floor_ratio = 1.0 - (self._cfg.stealth_max_off_15m_high_pct / 100.0)
+                if snap.usd_price < max_px_15m * floor_ratio:
+                    return CoiledTapeResult(False, "post_wick_dump")
+
+        min_swap_usd = max(5.0, self._cfg.min_meaningful_swap_usd)
+        cutoff_1h = now_ts - 3600.0
+        recent_1h = [
+            s
+            for s in swaps
+            if cutoff_1h <= s.timestamp <= (now_ts + 30.0) and s.volume_usd >= min_swap_usd
+        ]
+        if not recent_1h:
+            return CoiledTapeResult(False, "insufficient_accum_wallets")
+
+        bought_by_owner: dict[str, float] = {}
+        net_by_owner: dict[str, float] = {}
+        buy_times: list[float] = []
+        for s in recent_1h:
+            if s.side == "buy":
+                buy_times.append(s.timestamp)
+            if not s.owner:
+                continue
+            if s.side == "buy":
+                bought_by_owner[s.owner] = bought_by_owner.get(s.owner, 0.0) + s.volume_usd
+                net_by_owner[s.owner] = net_by_owner.get(s.owner, 0.0) + s.volume_usd
+            elif s.side == "sell":
+                net_by_owner[s.owner] = net_by_owner.get(s.owner, 0.0) - s.volume_usd
+
+        min_wallet_net = 20.0 if snap.mcap <= 35000.0 else 40.0
+        accum_owners = {
+            w: net
+            for w, net in net_by_owner.items()
+            if bought_by_owner.get(w, 0.0) >= min_wallet_net and net >= min_wallet_net
+        }
+
+        page_saturated = len(swaps) >= 35
+        eff_req_wallets = max(5, req_wallets - 1) if page_saturated else req_wallets
+        if len(accum_owners) < eff_req_wallets:
+            return CoiledTapeResult(
+                False,
+                "insufficient_accum_wallets",
+                accum_wallets=len(accum_owners),
+            )
+
+        gross_owned_buy_usd = sum(bought_by_owner.values())
+        retained_net_usd = sum(accum_owners.values())
+        retention_ratio = retained_net_usd / max(1.0, gross_owned_buy_usd)
+        if retention_ratio < self._cfg.stealth_min_retention_ratio:
+            return CoiledTapeResult(
+                False,
+                "wash_bot_absorption_churn",
+                accum_wallets=len(accum_owners),
+                retention_ratio=retention_ratio,
+            )
+
+        top_wallet_share = max(accum_owners.values()) / max(1.0, retained_net_usd)
+        if top_wallet_share > self._cfg.stealth_max_single_wallet_share:
+            return CoiledTapeResult(
+                False,
+                "single_whale_concentration",
+                accum_wallets=len(accum_owners),
+                retention_ratio=retention_ratio,
+                top_wallet_share=top_wallet_share,
+            )
+
+        wallet_buy_totals = [bought_by_owner[w] for w in accum_owners]
+        if len(wallet_buy_totals) >= 6:
+            mean_clip = sum(wallet_buy_totals) / len(wallet_buy_totals)
+            if mean_clip > 0.0:
+                var_clip = (
+                    sum((x - mean_clip) ** 2 for x in wallet_buy_totals)
+                    / len(wallet_buy_totals)
+                )
+                cv = math.sqrt(var_clip) / mean_clip
+                if cv < 0.10:
+                    return CoiledTapeResult(
+                        False,
+                        "sybil_splitter_clips",
+                        accum_wallets=len(accum_owners),
+                        retention_ratio=retention_ratio,
+                        top_wallet_share=top_wallet_share,
+                    )
+
+        active_buckets = len({int(ts // 300) for ts in buy_times})
+        span_sec = (max(buy_times) - min(buy_times)) if len(buy_times) >= 2 else 0.0
+        eff_1h = max(snap.num_organic_buyers_1h, snap.num_net_buyers_1h)
+        eff_5m = max(snap.num_organic_buyers_5m, snap.num_net_buyers_5m)
+        prior_55m_buyers = max(0, eff_1h - eff_5m)
+        jup_proves_prior_cadence = (
+            page_saturated
+            and prior_55m_buy >= req_prior_buy
+            and prior_55m_buyers >= 10
+        )
+        if (
+            active_buckets < self._cfg.stealth_min_active_5m_buckets
+            or span_sec < self._cfg.stealth_min_tape_span_seconds
+        ) and not jup_proves_prior_cadence:
+            return CoiledTapeResult(
+                False,
+                "single_spike_not_spaced_dca",
+                accum_wallets=len(accum_owners),
+                retention_ratio=retention_ratio,
+                top_wallet_share=top_wallet_share,
+                span_seconds=span_sec,
+                active_5m_buckets=active_buckets,
+            )
+
+        eff_buckets = (
+            max(active_buckets, self._cfg.stealth_min_active_5m_buckets + 1)
+            if jup_proves_prior_cadence
+            else active_buckets
+        )
+        return CoiledTapeResult(
+            passed=True,
+            reason="verified_stealth_accumulation",
+            accum_wallets=len(accum_owners),
+            retention_ratio=retention_ratio,
+            top_wallet_share=top_wallet_share,
+            span_seconds=span_sec,
+            active_5m_buckets=eff_buckets,
+        )
+
     async def enroll_candidate(
         self,
         snap: TokenSnapshot,
         age_minutes: float,
         source_tag: str = "screener",
         is_proactive_dormant: bool = False,
+        is_coiled_candidate: bool = False,
         forced_keyword: str | None = None,
         forced_burst_count: int = 0,
         og_rank: int | None = None,
@@ -612,6 +951,12 @@ class RevivalWatcher:
                 wc.catalyst_echo = True
                 wc.matched_keyword = kw
                 wc.catalyst_mint_count = max(wc.catalyst_mint_count, count)
+            if is_coiled_candidate and not wc.coiled_candidate:
+                wc.coiled_candidate = True
+                changed = True
+            if wc.initial_holders <= 0 and snap.holder_count > 0:
+                wc.initial_holders = snap.holder_count
+                changed = True
             if og_rank is not None and (wc.og_rank is None or og_rank < wc.og_rank):
                 wc.og_rank = og_rank
                 changed = True
@@ -631,10 +976,15 @@ class RevivalWatcher:
 
         # Lazy 0-CU enrollment:
         # 1) Proactive dormant OGs defer Birdeye swap-tape verification until human buyers bid.
-        # 2) Sub-Stage-1 scout pokes (`buy_vol_5m < $250/$300`) where Jupiter's rolling buckets
+        # 2) Coiled absorption candidates defer swap-tape retention audit until breakout ignition.
+        # 3) Sub-Stage-1 scout pokes (`buy_vol_5m < $250/$300`) where Jupiter's rolling buckets
         #    ALREADY prove $0 prior volume (`prior_55m <= $5` and `prior_23h <= $5` for >=24h)
         #    latch `silence_verified = True` at 0 Birdeye `txs` CUs immediately!
         last_tape_ts = 0.0
+        coiled_flag = bool(
+            (not self._cfg.revival_mode)
+            or (is_coiled_candidate and (self._cfg.coiled_mode or self._cfg.stealth_mode))
+        )
         req_stage1_buy = (
             self._cfg.min_buy_volume_with_catalyst_usd
             if matched
@@ -642,11 +992,22 @@ class RevivalWatcher:
         )
         prior_55m_enr = max(0.0, snap.vol_1h - snap.vol_5m)
         prior_23h_enr = max(0.0, snap.vol_24h - snap.vol_1h)
-        jup_zero_prior = prior_55m_enr <= self._cfg.min_meaningful_swap_usd and (
-            age_minutes < 1440.0 or prior_23h_enr <= self._cfg.min_meaningful_swap_usd
+        is_multi_wave_enr = (
+            age_minutes >= 1440.0 and prior_23h_enr > self._cfg.older_prior_day_max_vol_usd
         )
-        inferred_sil = 55.0 if age_minutes < 1440.0 else min(age_minutes, 1380.0)
-        req_sil_enr = _required_silence_minutes(age_minutes, self._cfg, matched, False)
+        jup_zero_prior = prior_55m_enr <= self._cfg.min_meaningful_swap_usd and (
+            age_minutes < 1440.0
+            or is_multi_wave_enr
+            or prior_23h_enr <= self._cfg.min_meaningful_swap_usd
+        )
+        inferred_sil = (
+            55.0
+            if (age_minutes < 1440.0 or is_multi_wave_enr)
+            else min(age_minutes, 1380.0)
+        )
+        req_sil_enr = _required_silence_minutes(
+            age_minutes, self._cfg, matched, is_multi_wave_enr
+        )
 
         if is_proactive_dormant:
             if snap.vol_24h == 0.0:
@@ -659,22 +1020,51 @@ class RevivalWatcher:
                 silence_min = min(age_minutes, 30.0)
             tape_buyers = 0
             silence_verified = False
+        elif coiled_flag:
+            silence_min = 0.0
+            tape_buyers = 0
+            silence_verified = False
         elif snap.buy_vol_5m < req_stage1_buy and jup_zero_prior and inferred_sil >= req_sil_enr:
             silence_min = inferred_sil
             tape_buyers = 0
             silence_verified = True
+        elif self._cfg.sniper_mode and snap.buy_vol_5m < req_stage1_buy:
+            silence_min = 0.0
+            tape_buyers = 0
+            silence_verified = False
+            if (
+                (self._cfg.coiled_mode or self._cfg.stealth_mode)
+                and not matched
+                and evaluate_coiled_prefilter(snap, self._cfg, age_minutes).passed
+            ):
+                coiled_flag = True
         else:
             audit = await self.verify_silence_for_snapshot(
                 snap, age_minutes, now, catalyst_echo=matched
             )
             if not audit.passed:
-                await self._store.record_rejected(snap.mint, audit.reason, ttl_seconds=1200.0, now_ts=now)
-                return False
-            silence_min = audit.silence_minutes
-            tape_buyers = audit.wakeup_unique_buyers
-            silence_verified = True
-            if not audit.used_rpc_fallback and audit.reason != "inferred_jupiter_zero_prior_vol":
-                last_tape_ts = now
+                # Rescue spaced-clip DCA/TWAP accumulators (`silence_gap_too_short`) into the
+                # coiled watchlist instead of banning them for 20m in `rejected_mints`!
+                if (
+                    (self._cfg.coiled_mode or self._cfg.stealth_mode)
+                    and not matched
+                    and evaluate_coiled_prefilter(snap, self._cfg, age_minutes).passed
+                ):
+                    coiled_flag = True
+                    silence_min = audit.silence_minutes
+                    tape_buyers = audit.wakeup_unique_buyers
+                    silence_verified = False
+                else:
+                    await self._store.record_rejected(
+                        snap.mint, audit.reason, ttl_seconds=1200.0, now_ts=now
+                    )
+                    return False
+            else:
+                silence_min = audit.silence_minutes
+                tape_buyers = audit.wakeup_unique_buyers
+                silence_verified = True
+                if not audit.used_rpc_fallback and audit.reason != "inferred_jupiter_zero_prior_vol":
+                    last_tape_ts = now
 
         # Enforce total 48h ring capacity by evicting oldest idle $0-vol Warm candidate first
         if len(self._ring) >= self._cfg.watch_max_candidates:
@@ -691,12 +1081,12 @@ class RevivalWatcher:
             await self._store.remove_watched_candidate(victim.mint)
 
         baseline_mcap = snap.mcap
-        if not is_proactive_dormant and snap.price_change_5m > 5.0:
+        if not is_proactive_dormant and snap.price_change_5m > (2.0 if coiled_flag else 5.0):
             baseline_mcap = snap.mcap / (1.0 + snap.price_change_5m / 100.0)
 
         initial_hot_sec = (
             self._cfg.watch_proactive_idle_hot_seconds
-            if (is_proactive_dormant and snap.vol_5m < 25.0)
+            if ((is_proactive_dormant or coiled_flag) and snap.vol_5m < 25.0)
             else self._cfg.watch_hot_window_seconds
         )
 
@@ -719,6 +1109,9 @@ class RevivalWatcher:
             og_rank=og_rank,
             peak_organic_buyers=snap.num_organic_buyers_5m,
             silence_verified=silence_verified,
+            coiled_candidate=coiled_flag,
+            accum_verified=False,
+            initial_holders=snap.holder_count,
             last_tape_check_ts=last_tape_ts,
             last_snapshot=snap,
         )
@@ -726,8 +1119,9 @@ class RevivalWatcher:
         await self._store.upsert_watched_candidate(wc)
 
         rank_str = f" | og=#{og_rank}" if og_rank is not None else ""
+        coiled_str = " | lane=coiled" if coiled_flag else ""
         logger.info(
-            "WATCHING %s (%s) | mc=$%.0f | age=%.0fm | flatline=%.0fm | catalyst=%s%s",
+            "WATCHING %s (%s) | mc=$%.0f | age=%.0fm | flatline=%.0fm | catalyst=%s%s%s",
             wc.symbol,
             wc.mint[:8],
             snap.mcap,
@@ -735,6 +1129,7 @@ class RevivalWatcher:
             silence_min,
             kw or "none",
             rank_str,
+            coiled_str,
         )
 
         # Evaluate immediately in case snapshot already satisfies full ignition
@@ -838,11 +1233,19 @@ class RevivalWatcher:
                 await self._store.remove_watched_candidate(mint)
                 continue
 
-            # Prune permanently escaped runners (> $35k MCap) and >=3h zero-trade dead watches
+            # Prune permanently escaped runners (> $35k curve / > $310k graduated coiled) and >=3h zero-trade dead watches
             if wc.armed_at_ts == 0.0:
+                evict_mc = (
+                    self._cfg.coiled_watch_evict_mcap_usd
+                    if (
+                        (self._cfg.coiled_mode or self._cfg.stealth_mode)
+                        and (wc.coiled_candidate or snap.is_graduated_amm)
+                    )
+                    else self._cfg.watch_evict_mcap_usd
+                )
                 if (
-                    self._cfg.watch_evict_mcap_usd > 0.0
-                    and snap.mcap >= self._cfg.watch_evict_mcap_usd
+                    evict_mc > 0.0
+                    and snap.mcap >= evict_mc
                     and (snap.liquidity >= 4000.0 or bool(snap.graduated_pool))
                 ):
                     self._ring.pop(mint, None)
@@ -863,14 +1266,34 @@ class RevivalWatcher:
                 mint, now
             )
             promoted = False
+            if wc.initial_holders <= 0 and snap.holder_count > 0:
+                wc.initial_holders = snap.holder_count
+                promoted = True
+            if (
+                (self._cfg.coiled_mode or self._cfg.stealth_mode)
+                and not wc.coiled_candidate
+                and (
+                    not self._cfg.revival_mode
+                    or snap.mcap > self._cfg.ingest_max_market_cap_usd
+                    or snap.is_graduated_amm
+                )
+                and not wc.source_tag.startswith(("catalyst:", "runner_og:"))
+                and evaluate_coiled_prefilter(snap, self._cfg, wc.current_age_minutes(now)).passed
+            ):
+                wc.coiled_candidate = True
+                promoted = True
+
             # Refresh catalyst match in case slop bots reacted AFTER wakeup started or hours later,
             # while protecting <14d unranked Organic revivals (e.g. CYBERLEEK) from copycat poisoning!
             can_match_catalyst = (
-                not self._cfg.sniper_mode
-                or wc.og_rank is not None
-                or wc.current_age_minutes(now) >= 14.0 * 1440.0
+                self._cfg.revival_mode
+                and (
+                    not self._cfg.sniper_mode
+                    or wc.og_rank is not None
+                    or wc.current_age_minutes(now) >= 14.0 * 1440.0
+                )
             )
-            if not wc.catalyst_echo and can_match_catalyst:
+            if not wc.catalyst_echo and not wc.coiled_candidate and can_match_catalyst:
                 matched, kw, count = self._catalyst.match_candidate(snap.symbol, snap.name, now)
                 if matched:
                     wc.catalyst_echo = True
@@ -885,12 +1308,20 @@ class RevivalWatcher:
                         wc.hot_until_ts = max(wc.hot_until_ts, now + hot_dur)
                     promoted = True
 
-            # Auto-promote Warm candidate to 3s Hot Tier on any sub-$22k wakeup trade,
+            # Auto-promote Warm candidate to 3s Hot Tier on any wakeup / coiled trade,
             # AND continuously extend Hot lease while an already-Hot candidate stays active!
+            hot_mc_cap = (
+                self._cfg.coiled_ingest_max_mcap_usd
+                if ((self._cfg.coiled_mode or self._cfg.stealth_mode) and wc.coiled_candidate)
+                else self._cfg.ingest_max_market_cap_usd
+            )
+            hot_vol_floor = (
+                max(25.0, 0.004 * snap.mcap) if wc.coiled_candidate else 25.0
+            )
             if (
                 not on_cooldown
-                and snap.vol_5m >= 25.0
-                and snap.mcap <= self._cfg.ingest_max_market_cap_usd
+                and snap.vol_5m >= hot_vol_floor
+                and snap.mcap <= hot_mc_cap
             ):
                 if mint not in hot_set:
                     wc.hot_until_ts = now + self._cfg.watch_hot_window_seconds
@@ -949,6 +1380,73 @@ class RevivalWatcher:
     ) -> bool:
         if self._store.is_on_cooldown(wc.mint, now_ts) or self._store.is_rejected(wc.mint, now_ts):
             return False
+
+        if wc.armed_at_ts > 0.0 and wc.armed_lane == "coiled_breakout":
+            return await self._evaluate_coiled_breakout(wc, snap, now_ts)
+
+        if wc.armed_at_ts > 0.0 and wc.armed_lane == "stealth_accum":
+            return await self._evaluate_stealth_accumulation(wc, snap, now_ts)
+
+        if not self._cfg.revival_mode:
+            if await self._evaluate_coiled_breakout(wc, snap, now_ts):
+                return True
+            if wc.armed_at_ts > 0.0:
+                return False
+            return await self._evaluate_stealth_accumulation(wc, snap, now_ts)
+
+        if wc.armed_at_ts == 0.0 and (self._cfg.coiled_mode or self._cfg.stealth_mode):
+            if snap.mcap > self._cfg.alert_max_market_cap_usd:
+                if await self._evaluate_coiled_breakout(wc, snap, now_ts):
+                    return True
+                if wc.armed_at_ts > 0.0:
+                    return False
+                return await self._evaluate_stealth_accumulation(wc, snap, now_ts)
+
+            prior_55m_ign = max(0.0, snap.vol_1h - snap.vol_5m)
+            is_revival_burst = (
+                prior_55m_ign <= self._cfg.same_day_prior_hour_max_vol_usd
+                or (snap.vol_5m / (snap.vol_1h + 1.0)) >= 0.70
+            )
+            has_23h_deep_sleep = (
+                wc.current_age_minutes(now_ts) >= 1440.0
+                and snap.vol_24h > 0.0
+                and max(0.0, snap.vol_24h - snap.vol_1h) <= self._cfg.older_prior_day_max_vol_usd
+            )
+            if wc.coiled_candidate and not wc.silence_verified and not is_revival_burst:
+                if await self._evaluate_coiled_breakout(wc, snap, now_ts):
+                    return True
+                if wc.armed_at_ts > 0.0:
+                    return False
+                if await self._evaluate_stealth_accumulation(wc, snap, now_ts):
+                    return True
+                if wc.armed_at_ts > 0.0 or not has_23h_deep_sleep:
+                    return False
+                # Multi-day 23h deep-sleep revivals that acquired `coiled_candidate=True` on early
+                # scout buys still fall through to `_evaluate_revival_lane`!
+
+        revival_fired = await self._evaluate_revival_lane(wc, snap, now_ts)
+        if revival_fired or wc.armed_at_ts > 0.0:
+            return revival_fired
+
+        # Fallback: if a sub-$25k Organic watch did not fire on pure flatline revival because
+        # prior-55m absorption volume was present (`vol_1h - vol_5m >= $350`), check Coiled & Stealth!
+        if (
+            (self._cfg.coiled_mode or self._cfg.stealth_mode)
+            and not wc.source_tag.startswith(("catalyst:", "runner_og:"))
+            and snap.buy_vol_1h >= self._cfg.coiled_prefilter_min_buy_vol_1h_usd
+            and max(0.0, snap.vol_1h - snap.vol_5m) >= self._cfg.coiled_min_prior_55m_vol_usd
+        ):
+            if await self._evaluate_coiled_breakout(wc, snap, now_ts):
+                return True
+            if wc.armed_at_ts > 0.0:
+                return False
+            return await self._evaluate_stealth_accumulation(wc, snap, now_ts)
+
+        return False
+
+    async def _evaluate_revival_lane(
+        self, wc: WatchedCandidate, snap: TokenSnapshot, now_ts: float
+    ) -> bool:
 
         # Early disarm check for armed Sniper setups:
         #   - Before 45s elapsed: disarm immediately on >10% drop below armed_mcap or >15% rollover off armed_peak_mcap.
@@ -1268,6 +1766,7 @@ class RevivalWatcher:
                 wc.armed_at_ts = now_ts
                 wc.armed_mcap = snap.mcap
                 wc.armed_peak_mcap = snap.mcap
+                wc.armed_lane = "revival"
                 wc.hot_until_ts = max(wc.hot_until_ts, now_ts + 300.0)
                 await self._store.upsert_watched_candidate(wc)
                 logger.info(
@@ -1286,6 +1785,7 @@ class RevivalWatcher:
                     wc.armed_at_ts = 0.0
                     wc.armed_mcap = 0.0
                     wc.armed_peak_mcap = 0.0
+                    wc.armed_lane = ""
                 return False
 
             peak_base = max(wc.armed_peak_mcap, wc.armed_mcap)
@@ -1296,6 +1796,7 @@ class RevivalWatcher:
                 wc.armed_at_ts = 0.0
                 wc.armed_mcap = 0.0
                 wc.armed_peak_mcap = 0.0
+                wc.armed_lane = ""
                 await self._record_shadow_suppression(
                     wc, snap, breakdown, effective_buyers, now_ts, "failed_hold_confirmation"
                 )
@@ -1311,6 +1812,7 @@ class RevivalWatcher:
                 wc.armed_at_ts = 0.0
                 wc.armed_mcap = 0.0
                 wc.armed_peak_mcap = 0.0
+                wc.armed_lane = ""
                 await self._record_shadow_suppression(
                     wc, snap, breakdown, effective_buyers, now_ts, "score_above_sniper_max"
                 )
@@ -1331,6 +1833,7 @@ class RevivalWatcher:
                 wc.armed_at_ts = 0.0
                 wc.armed_mcap = 0.0
                 wc.armed_peak_mcap = 0.0
+                wc.armed_lane = ""
                 await self._record_shadow_suppression(
                     wc, snap, breakdown, effective_buyers, now_ts, tape_reject
                 )
@@ -1370,9 +1873,10 @@ class RevivalWatcher:
             breakdown=breakdown,
             effective_buyers_5m=effective_buyers,
             now_ts=now_ts,
-            score_version="v5.6" if self._cfg.sniper_mode else "v2",
+            score_version="v6.0" if self._cfg.sniper_mode else "v2",
             dispatched=True,
             suppressed_reason="",
+            setup_type="revival",
         )
         if self._store.cooldown_until(wc.mint) >= wc.expires_at:
             self._ring.pop(wc.mint, None)
@@ -1386,8 +1890,1007 @@ class RevivalWatcher:
             wc.armed_at_ts = 0.0
             wc.armed_mcap = 0.0
             wc.armed_peak_mcap = 0.0
+            wc.armed_lane = ""
             await self._store.upsert_watched_candidate(wc)
         return True
+
+    async def _evaluate_coiled_breakout(
+        self, wc: WatchedCandidate, snap: TokenSnapshot, now_ts: float
+    ) -> bool:
+        """
+        Evaluates Mode A — Coiled Breakout (`🏺 [COILED BREAKOUT]`):
+        Requires a verified 1-hour on-chain accumulation base (MCap-proportional inflow,
+        multi-wallet retention, compressed pre-breakout 55m box) paired with a fresh 5m
+        expansion candle breaking out of the box, up to $250k MCap on graduated AMM pools.
+        """
+        if not self._cfg.coiled_mode or wc.source_tag.startswith(("catalyst:", "runner_og:")):
+            return False
+
+        is_graduated = snap.is_graduated_amm
+        is_ungraduated_curve = bool(snap.launchpad and not snap.graduated_pool)
+
+        # Early disarm check for already-armed Coiled setups
+        if wc.armed_at_ts > 0.0:
+            held_elapsed = now_ts - wc.armed_at_ts
+            held_ready = held_elapsed >= self._cfg.sniper_confirm_hold_seconds
+            min_hold_ratio = self._cfg.sniper_confirm_hold_min_ratio if held_ready else 0.90
+            peak_base = max(wc.armed_peak_mcap, wc.armed_mcap)
+            min_peak_ratio = self._cfg.sniper_confirm_hold_min_peak_ratio if held_ready else 0.85
+            if (
+                snap.mcap < wc.armed_mcap * min_hold_ratio
+                or snap.mcap < peak_base * min_peak_ratio
+            ):
+                wc.armed_at_ts = 0.0
+                wc.armed_mcap = 0.0
+                wc.armed_peak_mcap = 0.0
+                wc.armed_lane = ""
+                if held_ready or snap.mcap < wc.entry_mcap:
+                    bd = self._score_coiled_snapshot(wc, snap)
+                    eff_5m = max(snap.num_organic_buyers_5m, wc.tape_unique_buyers, snap.num_net_buyers_5m)
+                    await self._record_shadow_suppression(
+                        wc,
+                        snap,
+                        bd,
+                        eff_5m,
+                        now_ts,
+                        "failed_hold_confirmation",
+                        setup_type="coiled_breakout",
+                    )
+                return False
+            wc.armed_peak_mcap = max(peak_base, snap.mcap)
+
+        is_armed_window = wc.armed_at_ts > 0.0 and (now_ts - wc.armed_at_ts) <= 180.0
+
+        if is_ungraduated_curve:
+            max_mc = (
+                self._cfg.coiled_armed_max_mcap_curve_usd
+                if is_armed_window
+                else self._cfg.coiled_max_mcap_curve_usd
+            )
+        elif is_graduated:
+            max_mc = (
+                self._cfg.coiled_armed_max_mcap_graduated_usd
+                if is_armed_window
+                else self._cfg.coiled_max_mcap_graduated_usd
+            )
+        else:
+            return False
+
+        if snap.mcap < self._cfg.min_market_cap_usd or snap.mcap > max_mc:
+            if is_armed_window and snap.mcap > max_mc:
+                wc.armed_at_ts = 0.0
+                wc.armed_mcap = 0.0
+                wc.armed_peak_mcap = 0.0
+                wc.armed_lane = ""
+            return False
+
+        if is_graduated:
+            req_liq = required_coiled_graduated_liquidity(snap.mcap, self._cfg)
+            if snap.liquidity < req_liq:
+                return False
+
+        # Stage-1 0-CU Coiled Absorption Base Gates (proportional to MCap)
+        prior_55m_buy = max(0.0, snap.buy_vol_1h - snap.buy_vol_5m)
+        req_prior_buy = max(
+            self._cfg.coiled_min_prior_55m_buy_usd,
+            self._cfg.coiled_prior_55m_buy_mcap_ratio * snap.mcap,
+        )
+        if prior_55m_buy < req_prior_buy:
+            return False
+
+        req_net_1h = max(
+            self._cfg.coiled_min_net_inflow_1h_usd,
+            self._cfg.coiled_net_1h_mcap_ratio * snap.mcap,
+        )
+        if snap.net_buy_1h < req_net_1h or snap.buy_skew_1h < self._cfg.coiled_min_buy_skew_1h:
+            if is_armed_window and snap.net_buy_1h < req_net_1h * 0.75:
+                wc.armed_at_ts = 0.0
+                wc.armed_mcap = 0.0
+                wc.armed_peak_mcap = 0.0
+                wc.armed_lane = ""
+            return False
+
+        eff_buyers_1h = max(
+            snap.num_organic_buyers_1h, snap.num_net_buyers_1h, wc.accum_tape_wallets
+        )
+        req_buyers_1h = (
+            self._cfg.coiled_min_buyers_1h
+            if snap.mcap <= 25000.0
+            else (
+                self._cfg.coiled_mid_buyers_1h
+                if snap.mcap <= 75000.0
+                else self._cfg.coiled_high_buyers_1h
+            )
+        )
+        if eff_buyers_1h < req_buyers_1h:
+            return False
+
+        # Stage-1 5m Breakout Candle Trigger ("Breaking Out of the Box")
+        min_5m_chg = (
+            self._cfg.coiled_deep_amm_min_price_change_5m_pct
+            if (is_graduated and snap.mcap > 50000.0 and snap.liquidity >= 10000.0)
+            else self._cfg.coiled_min_price_change_5m_pct
+        )
+        if not is_armed_window:
+            if snap.price_change_5m < min_5m_chg:
+                return False
+        else:
+            expansion_vs_box = snap.mcap / max(1.0, wc.entry_mcap)
+            if snap.price_change_5m < (min_5m_chg * 0.65) and expansion_vs_box < 1.08:
+                return False
+
+        # Re-anchor entry_mcap to pre-5m box if candidate jumped directly onto breakout tick
+        if not is_armed_window and snap.price_change_5m >= min_5m_chg:
+            implied_box = max(
+                self._cfg.min_market_cap_usd,
+                snap.mcap / (1.0 + snap.price_change_5m / 100.0),
+            )
+            if implied_box < wc.entry_mcap:
+                wc.entry_mcap = implied_box
+
+        wc.age_minutes = wc.current_age_minutes(now_ts)
+        vol_accel = (snap.buy_vol_5m * 12.0) / max(1.0, snap.buy_vol_1h)
+        eff_buyers_5m = max(
+            snap.num_organic_buyers_5m, wc.tape_unique_buyers, snap.num_net_buyers_5m
+        )
+        breakdown = self._score_coiled_snapshot(wc, snap)
+
+        # Stage-2 Sniper Quality & Anti-Trap Gates for Coiled Breakouts
+        suppressed_reason = self._evaluate_coiled_sniper_gates(
+            wc=wc,
+            snap=snap,
+            breakdown=breakdown,
+            vol_accel=vol_accel,
+            eff_buyers_5m=eff_buyers_5m,
+            is_armed_window=is_armed_window,
+        )
+        if suppressed_reason is not None:
+            if wc.armed_at_ts > 0.0 and suppressed_reason in (
+                "insufficient_net_inflow",
+                "heavy_sell_distribution",
+                "bundled_top_holders",
+                "underwater_dead_cat",
+                "meteora_pool",
+            ):
+                wc.armed_at_ts = 0.0
+                wc.armed_mcap = 0.0
+                wc.armed_peak_mcap = 0.0
+                wc.armed_lane = ""
+            await self._record_shadow_suppression(
+                wc,
+                snap,
+                breakdown,
+                eff_buyers_5m,
+                now_ts,
+                suppressed_reason,
+                setup_type="coiled_breakout",
+            )
+            return False
+
+        if await self.is_meteora_primary_pool(wc.mint, now_ts):
+            wc.armed_at_ts = 0.0
+            wc.armed_mcap = 0.0
+            wc.armed_peak_mcap = 0.0
+            wc.armed_lane = ""
+            self._ring.pop(wc.mint, None)
+            await self._store.remove_watched_candidate(wc.mint)
+            await self._record_shadow_suppression(
+                wc,
+                snap,
+                breakdown,
+                eff_buyers_5m,
+                now_ts,
+                "meteora_pool",
+                setup_type="coiled_breakout",
+            )
+            return False
+
+        # 10-CU Swap-Tape Absorption Audit (executed once before arming; latched in `accum_verified`)
+        if not wc.accum_verified:
+            if (now_ts - wc.last_tape_check_ts) < self._cfg.coiled_tape_poll_cooldown_sec:
+                return False
+            tape_res = await self.verify_coiled_absorption_tape(snap, now_ts)
+            wc.last_tape_check_ts = now_ts
+            if not tape_res.passed:
+                if tape_res.reason != "tape_unavailable":
+                    await self._record_shadow_suppression(
+                        wc,
+                        snap,
+                        breakdown,
+                        eff_buyers_5m,
+                        now_ts,
+                        tape_res.reason,
+                        setup_type="coiled_breakout",
+                    )
+                return False
+            wc.accum_verified = True
+            wc.coiled_candidate = True
+            wc.accum_tape_wallets = tape_res.accum_wallets
+            wc.accum_retention_ratio = tape_res.retention_ratio
+            breakdown = self._score_coiled_snapshot(wc, snap)
+            if breakdown.total_score < self._cfg.coiled_min_alert_score:
+                await self._record_shadow_suppression(
+                    wc,
+                    snap,
+                    breakdown,
+                    eff_buyers_5m,
+                    now_ts,
+                    "score_below_sniper_min",
+                    setup_type="coiled_breakout",
+                )
+                return False
+            if (
+                not is_armed_window
+                and self._cfg.coiled_max_alert_score > 0.0
+                and breakdown.total_score > self._cfg.coiled_max_alert_score
+            ):
+                await self._record_shadow_suppression(
+                    wc,
+                    snap,
+                    breakdown,
+                    eff_buyers_5m,
+                    now_ts,
+                    "score_above_sniper_max",
+                    setup_type="coiled_breakout",
+                )
+                return False
+
+        # 45s Multi-Poll Hold Confirmation
+        if self._cfg.sniper_mode and self._cfg.sniper_confirm_hold_seconds > 0.0:
+            if not is_armed_window:
+                wc.armed_at_ts = now_ts
+                wc.armed_mcap = snap.mcap
+                wc.armed_peak_mcap = snap.mcap
+                wc.armed_lane = "coiled_breakout"
+                wc.hot_until_ts = max(wc.hot_until_ts, now_ts + 300.0)
+                await self._store.upsert_watched_candidate(wc)
+                logger.info(
+                    "ARMED SNIPER %s (%s) | mc=$%.0f | score=%.1f | lane=coiled | holding %.0fs to confirm follow-through",
+                    wc.symbol,
+                    wc.mint[:8],
+                    snap.mcap,
+                    breakdown.total_score,
+                    self._cfg.sniper_confirm_hold_seconds,
+                )
+                return False
+
+            held_sec = now_ts - wc.armed_at_ts
+            if held_sec < self._cfg.sniper_confirm_hold_seconds:
+                if snap.mcap < wc.armed_mcap * 0.90:
+                    wc.armed_at_ts = 0.0
+                    wc.armed_mcap = 0.0
+                    wc.armed_peak_mcap = 0.0
+                    wc.armed_lane = ""
+                return False
+
+            peak_base = max(wc.armed_peak_mcap, wc.armed_mcap)
+            if (
+                snap.mcap < wc.armed_mcap * self._cfg.sniper_confirm_hold_min_ratio
+                or snap.mcap < peak_base * self._cfg.sniper_confirm_hold_min_peak_ratio
+            ):
+                wc.armed_at_ts = 0.0
+                wc.armed_mcap = 0.0
+                wc.armed_peak_mcap = 0.0
+                wc.armed_lane = ""
+                await self._record_shadow_suppression(
+                    wc,
+                    snap,
+                    breakdown,
+                    eff_buyers_5m,
+                    now_ts,
+                    "failed_hold_confirmation",
+                    setup_type="coiled_breakout",
+                )
+                return False
+
+        if self._cfg.sniper_mode:
+            if (
+                self._cfg.coiled_max_alert_score > 0.0
+                and breakdown.total_score > self._cfg.coiled_max_alert_score
+            ):
+                wc.armed_at_ts = 0.0
+                wc.armed_mcap = 0.0
+                wc.armed_peak_mcap = 0.0
+                wc.armed_lane = ""
+                await self._record_shadow_suppression(
+                    wc,
+                    snap,
+                    breakdown,
+                    eff_buyers_5m,
+                    now_ts,
+                    "score_above_sniper_max",
+                    setup_type="coiled_breakout",
+                )
+                if self._cfg.sniper_max_score_cooldown_sec > 0.0:
+                    wc.hot_until_ts = 0.0
+                    await self._store.record_rejected(
+                        wc.mint,
+                        "score_above_sniper_max",
+                        ttl_seconds=self._cfg.sniper_max_score_cooldown_sec,
+                        now_ts=now_ts,
+                    )
+                return False
+
+            tape_reject = await self.verify_pre_fire_tape(
+                snap, now_ts, armed_mcap=wc.armed_mcap
+            )
+            if tape_reject is not None:
+                wc.armed_at_ts = 0.0
+                wc.armed_mcap = 0.0
+                wc.armed_peak_mcap = 0.0
+                wc.armed_lane = ""
+                await self._record_shadow_suppression(
+                    wc,
+                    snap,
+                    breakdown,
+                    eff_buyers_5m,
+                    now_ts,
+                    tape_reject,
+                    setup_type="coiled_breakout",
+                )
+                return False
+
+        if not self._store.claim_alert_slot_sync(
+            wc.mint, self._cfg.alert_cooldown_seconds, now_ts
+        ):
+            return False
+
+        dispatched = await self._on_alert(wc, snap, breakdown)
+        if not dispatched:
+            self._store.release_alert_slot_sync(wc.mint)
+            return False
+
+        self._alerts_dispatched_count += 1
+        await self._store.persist_alert(
+            mint=wc.mint,
+            symbol=wc.symbol,
+            mcap_usd=snap.mcap,
+            score=breakdown.total_score,
+            cooldown_seconds=self._cfg.alert_cooldown_seconds,
+            now_ts=now_ts,
+        )
+        eff_1h = max(
+            snap.num_organic_buyers_1h, snap.num_net_buyers_1h, wc.accum_tape_wallets
+        )
+        await self._store.record_alert_call(
+            wc=wc,
+            snap=snap,
+            breakdown=breakdown,
+            effective_buyers_5m=eff_buyers_5m,
+            now_ts=now_ts,
+            score_version="v6.0",
+            dispatched=True,
+            suppressed_reason="",
+            setup_type="coiled_breakout",
+            effective_buyers_1h=eff_1h,
+        )
+        if self._store.cooldown_until(wc.mint) >= wc.expires_at:
+            self._ring.pop(wc.mint, None)
+            await self._store.remove_watched_candidate(wc.mint)
+        else:
+            wc.hot_until_ts = 0.0
+            wc.entry_mcap = snap.mcap
+            wc.accum_verified = False
+            wc.stealth_verified = False
+            wc.last_tape_check_ts = 0.0
+            wc.armed_at_ts = 0.0
+            wc.armed_mcap = 0.0
+            wc.armed_peak_mcap = 0.0
+            wc.armed_lane = ""
+            await self._store.upsert_watched_candidate(wc)
+        return True
+
+    async def _evaluate_stealth_accumulation(
+        self, wc: WatchedCandidate, snap: TokenSnapshot, now_ts: float
+    ) -> bool:
+        """
+        Evaluates Mode B — Pre-Breakout Stealth Accumulation (`🧲 [STEALTH ACCUMULATION]`):
+        Detects quiet floor absorption BEFORE the breakout candle (`price_change_5m < +8..+10%`,
+        `price_change_1h` compressed in `[-8%, +25%]`), verifies multi-bucket DCA retention on
+        the swap tape (`>=72%` retention across `>=3` 5m buckets over `>=18m`), holds `180s`
+        to confirm floor defense (`>=0.96x`), and keeps the candidate on watch so Mode A
+        (`🏺 [COILED BREAKOUT]`) can still fire once expansion ignites.
+        """
+        if (
+            not self._cfg.stealth_mode
+            or self._store.is_stealth_on_cooldown(wc.mint, now_ts)
+            or wc.source_tag.startswith(("catalyst:", "runner_og:"))
+        ):
+            return False
+
+        is_graduated = snap.is_graduated_amm
+        is_ungraduated_curve = bool(snap.launchpad and not snap.graduated_pool)
+        min_coiled_5m = (
+            self._cfg.coiled_deep_amm_min_price_change_5m_pct
+            if (is_graduated and snap.mcap > 50000.0 and snap.liquidity >= 10000.0)
+            else self._cfg.coiled_min_price_change_5m_pct
+        )
+        vol_accel = (snap.buy_vol_5m * 12.0) / max(1.0, snap.buy_vol_1h)
+
+        # Mid-Hold Breakout Upgrade: if the token erupts into a breakout candle while holding
+        # its 180s Stealth floor, hand off immediately to Mode A (`_evaluate_coiled_breakout`)!
+        if wc.armed_at_ts > 0.0 and wc.armed_lane == "stealth_accum":
+            if (
+                self._cfg.coiled_mode
+                and snap.price_change_5m >= min_coiled_5m
+                and vol_accel >= self._cfg.coiled_min_vol_accel_ratio
+            ):
+                wc.armed_at_ts = 0.0
+                wc.armed_mcap = 0.0
+                wc.armed_peak_mcap = 0.0
+                wc.armed_lane = ""
+                return await self._evaluate_coiled_breakout(wc, snap, now_ts)
+
+            held_elapsed = now_ts - wc.armed_at_ts
+            held_ready = held_elapsed >= self._cfg.stealth_confirm_hold_seconds
+            min_floor_ratio = (
+                self._cfg.stealth_confirm_hold_min_ratio if held_ready else 0.93
+            )
+            peak_base = max(wc.armed_peak_mcap, wc.armed_mcap)
+            min_peak_ratio = 0.90 if held_ready else 0.86
+            if (
+                snap.mcap < wc.armed_mcap * min_floor_ratio
+                or snap.mcap < peak_base * min_peak_ratio
+            ):
+                wc.armed_at_ts = 0.0
+                wc.armed_mcap = 0.0
+                wc.armed_peak_mcap = 0.0
+                wc.armed_lane = ""
+                if held_ready or snap.mcap < wc.entry_mcap * 0.94:
+                    bd = self._score_stealth_snapshot(wc, snap)
+                    eff_5m = max(
+                        snap.num_organic_buyers_5m,
+                        wc.tape_unique_buyers,
+                        snap.num_net_buyers_5m,
+                    )
+                    await self._record_shadow_suppression(
+                        wc,
+                        snap,
+                        bd,
+                        eff_5m,
+                        now_ts,
+                        "failed_stealth_floor_hold",
+                        setup_type="stealth_accum",
+                    )
+                return False
+            wc.armed_peak_mcap = max(peak_base, snap.mcap)
+
+        max_arm_window = max(360.0, self._cfg.stealth_confirm_hold_seconds * 2.0)
+        is_armed_window = (
+            wc.armed_at_ts > 0.0
+            and wc.armed_lane == "stealth_accum"
+            and (now_ts - wc.armed_at_ts) <= max_arm_window
+        )
+
+        if is_ungraduated_curve:
+            if snap.holder_count < self._cfg.stealth_min_curve_holders:
+                return False
+            max_mc = self._cfg.stealth_max_mcap_curve_usd * (
+                1.15 if is_armed_window else 1.0
+            )
+        elif is_graduated:
+            max_mc = self._cfg.stealth_max_mcap_graduated_usd * (
+                1.10 if is_armed_window else 1.0
+            )
+            req_liq = required_coiled_graduated_liquidity(snap.mcap, self._cfg)
+            if snap.liquidity < req_liq:
+                return False
+        else:
+            return False
+
+        if snap.mcap < self._cfg.min_market_cap_usd or snap.mcap > max_mc:
+            if is_armed_window and snap.mcap > max_mc:
+                wc.armed_at_ts = 0.0
+                wc.armed_mcap = 0.0
+                wc.armed_peak_mcap = 0.0
+                wc.armed_lane = ""
+            return False
+
+        # Compression Window Gates: strictly pre-breakout (`5m < min_coiled_5m` before arming)
+        if not is_armed_window:
+            if (
+                snap.price_change_5m < self._cfg.stealth_min_price_change_5m_pct
+                or snap.price_change_5m >= min_coiled_5m
+            ):
+                return False
+            if (
+                snap.price_change_1h < self._cfg.stealth_min_price_change_1h_pct
+                or snap.price_change_1h > self._cfg.stealth_max_price_change_1h_pct
+            ):
+                return False
+            if (
+                snap.price_change_24h > self._cfg.stealth_max_price_change_24h_pct
+                or snap.price_change_6h < self._cfg.stealth_min_price_change_6h_pct
+            ):
+                return False
+        else:
+            if (
+                snap.price_change_5m < (self._cfg.stealth_min_price_change_5m_pct - 2.0)
+                or snap.price_change_1h > (self._cfg.stealth_max_price_change_1h_pct + 8.0)
+                or snap.price_change_1h < (self._cfg.stealth_min_price_change_1h_pct - 3.0)
+            ):
+                return False
+
+        eff_gate_mcap = (
+            min(snap.mcap, wc.armed_mcap)
+            if (is_armed_window and wc.armed_mcap > 0.0)
+            else snap.mcap
+        )
+        req_buy_1h = max(
+            self._cfg.stealth_min_buy_vol_1h_usd,
+            self._cfg.stealth_buy_1h_mcap_ratio * eff_gate_mcap,
+        )
+        req_net_1h = max(
+            self._cfg.stealth_min_net_inflow_1h_usd,
+            self._cfg.stealth_net_1h_mcap_ratio * eff_gate_mcap,
+        )
+        prior_55m_buy = max(0.0, snap.buy_vol_1h - snap.buy_vol_5m)
+        req_prior_buy = max(
+            self._cfg.stealth_min_prior_55m_buy_usd,
+            self._cfg.stealth_prior_55m_buy_mcap_ratio * eff_gate_mcap,
+        )
+        if (
+            snap.buy_vol_1h < req_buy_1h
+            or snap.net_buy_1h < req_net_1h
+            or prior_55m_buy < req_prior_buy
+        ):
+            if is_armed_window and snap.net_buy_1h < req_net_1h * 0.80:
+                wc.armed_at_ts = 0.0
+                wc.armed_mcap = 0.0
+                wc.armed_peak_mcap = 0.0
+                wc.armed_lane = ""
+            return False
+
+        min_skew_1h = (
+            max(0.63, self._cfg.stealth_min_buy_skew_1h - 0.02)
+            if is_armed_window
+            else self._cfg.stealth_min_buy_skew_1h
+        )
+        if snap.buy_skew_1h < min_skew_1h:
+            if is_armed_window and snap.buy_skew_1h < 0.60:
+                wc.armed_at_ts = 0.0
+                wc.armed_mcap = 0.0
+                wc.armed_peak_mcap = 0.0
+                wc.armed_lane = ""
+            return False
+
+        eff_buyers_5m = max(
+            snap.num_organic_buyers_5m, wc.tape_unique_buyers, snap.num_net_buyers_5m
+        )
+        if not is_armed_window:
+            req_live_5m = max(
+                self._cfg.stealth_min_live_buy_vol_5m_usd,
+                self._cfg.stealth_live_buy_5m_mcap_ratio * eff_gate_mcap,
+            )
+            if (
+                snap.buy_vol_5m < req_live_5m
+                or snap.buy_skew_5m < self._cfg.stealth_min_buy_skew_5m
+            ):
+                return False
+        elif snap.sell_vol_5m > snap.buy_vol_5m * 1.25 and snap.sell_vol_5m >= 250.0:
+            wc.armed_at_ts = 0.0
+            wc.armed_mcap = 0.0
+            wc.armed_peak_mcap = 0.0
+            wc.armed_lane = ""
+            bd = self._score_stealth_snapshot(wc, snap)
+            await self._record_shadow_suppression(
+                wc,
+                snap,
+                bd,
+                eff_buyers_5m,
+                now_ts,
+                "heavy_sell_distribution",
+                setup_type="stealth_accum",
+            )
+            return False
+
+        eff_buyers_1h = max(
+            snap.num_organic_buyers_1h, snap.num_net_buyers_1h, wc.accum_tape_wallets
+        )
+        req_buyers_1h = (
+            self._cfg.stealth_min_buyers_1h
+            if eff_gate_mcap <= 25000.0
+            else (
+                self._cfg.stealth_mid_buyers_1h
+                if eff_gate_mcap <= 75000.0
+                else self._cfg.stealth_high_buyers_1h
+            )
+        )
+        if eff_buyers_1h < req_buyers_1h:
+            return False
+
+        if (
+            snap.buy_organic_vol_1h > 0.0
+            and (snap.buy_organic_vol_1h / max(1.0, snap.buy_vol_1h))
+            < self._cfg.stealth_min_organic_vol_ratio_1h
+        ):
+            return False
+
+        wc.age_minutes = wc.current_age_minutes(now_ts)
+        breakdown = self._score_stealth_snapshot(wc, snap)
+
+        if snap.top_holders_pct > self._cfg.sniper_max_top_holders_pct:
+            await self._record_shadow_suppression(
+                wc,
+                snap,
+                breakdown,
+                eff_buyers_5m,
+                now_ts,
+                "bundled_top_holders",
+                setup_type="stealth_accum",
+            )
+            return False
+
+        total_txs_1h = snap.num_buys_1h + snap.num_sells_1h
+        if (
+            total_txs_1h >= 24
+            and snap.num_traders_1h > 0
+            and (total_txs_1h / snap.num_traders_1h) > 7.5
+        ):
+            await self._record_shadow_suppression(
+                wc,
+                snap,
+                breakdown,
+                eff_buyers_5m,
+                now_ts,
+                "wash_bot_volume",
+                setup_type="stealth_accum",
+            )
+            return False
+
+        if await self.is_meteora_primary_pool(wc.mint, now_ts):
+            wc.armed_at_ts = 0.0
+            wc.armed_mcap = 0.0
+            wc.armed_peak_mcap = 0.0
+            wc.armed_lane = ""
+            self._ring.pop(wc.mint, None)
+            await self._store.remove_watched_candidate(wc.mint)
+            await self._record_shadow_suppression(
+                wc,
+                snap,
+                breakdown,
+                eff_buyers_5m,
+                now_ts,
+                "meteora_pool",
+                setup_type="stealth_accum",
+            )
+            return False
+
+        # 10-CU Swap-Tape Spaced DCA & Retention Audit (60s throttle; latches both stealth & coiled)
+        if not wc.stealth_verified:
+            if (now_ts - wc.last_tape_check_ts) < self._cfg.stealth_tape_poll_cooldown_sec:
+                return False
+            tape_res = await self.verify_stealth_accumulation_tape(snap, now_ts)
+            wc.last_tape_check_ts = now_ts
+            if not tape_res.passed:
+                if tape_res.reason != "tape_unavailable":
+                    await self._record_shadow_suppression(
+                        wc,
+                        snap,
+                        breakdown,
+                        eff_buyers_5m,
+                        now_ts,
+                        tape_res.reason,
+                        setup_type="stealth_accum",
+                    )
+                return False
+            wc.stealth_verified = True
+            wc.accum_verified = True
+            wc.coiled_candidate = True
+            wc.accum_tape_wallets = max(wc.accum_tape_wallets, tape_res.accum_wallets)
+            wc.accum_retention_ratio = tape_res.retention_ratio
+            wc.stealth_active_buckets = tape_res.active_5m_buckets
+
+        breakdown = self._score_stealth_snapshot(wc, snap)
+        if breakdown.total_score < self._cfg.stealth_min_alert_score:
+            await self._record_shadow_suppression(
+                wc,
+                snap,
+                breakdown,
+                eff_buyers_5m,
+                now_ts,
+                "score_below_stealth_min",
+                setup_type="stealth_accum",
+            )
+            return False
+        if (
+            not is_armed_window
+            and self._cfg.stealth_max_alert_score > 0.0
+            and breakdown.total_score > self._cfg.stealth_max_alert_score
+        ):
+            await self._record_shadow_suppression(
+                wc,
+                snap,
+                breakdown,
+                eff_buyers_5m,
+                now_ts,
+                "score_above_stealth_max",
+                setup_type="stealth_accum",
+            )
+            return False
+
+        # 180s Floor-Defense Hold Confirmation
+        if self._cfg.stealth_confirm_hold_seconds > 0.0:
+            if not is_armed_window:
+                wc.armed_at_ts = now_ts
+                wc.armed_mcap = snap.mcap
+                wc.armed_peak_mcap = snap.mcap
+                wc.armed_lane = "stealth_accum"
+                wc.hot_until_ts = max(
+                    wc.hot_until_ts, now_ts + self._cfg.stealth_confirm_hold_seconds + 120.0
+                )
+                await self._store.upsert_watched_candidate(wc)
+                logger.info(
+                    "ARMED STEALTH %s (%s) | mc=$%.0f | score=%.1f | holding %.0fs to confirm floor defense",
+                    wc.symbol,
+                    wc.mint[:8],
+                    snap.mcap,
+                    breakdown.total_score,
+                    self._cfg.stealth_confirm_hold_seconds,
+                )
+                return False
+
+            held_sec = now_ts - wc.armed_at_ts
+            if held_sec < self._cfg.stealth_confirm_hold_seconds:
+                return False
+
+            peak_base = max(wc.armed_peak_mcap, wc.armed_mcap)
+            if (
+                snap.mcap < wc.armed_mcap * self._cfg.stealth_confirm_hold_min_ratio
+                or snap.mcap < peak_base * 0.90
+            ):
+                wc.armed_at_ts = 0.0
+                wc.armed_mcap = 0.0
+                wc.armed_peak_mcap = 0.0
+                wc.armed_lane = ""
+                await self._record_shadow_suppression(
+                    wc,
+                    snap,
+                    breakdown,
+                    eff_buyers_5m,
+                    now_ts,
+                    "failed_stealth_floor_hold",
+                    setup_type="stealth_accum",
+                )
+                return False
+
+        tape_reject = await self.verify_pre_fire_tape(
+            snap, now_ts, armed_mcap=wc.armed_mcap
+        )
+        if tape_reject is not None:
+            wc.armed_at_ts = 0.0
+            wc.armed_mcap = 0.0
+            wc.armed_peak_mcap = 0.0
+            wc.armed_lane = ""
+            await self._record_shadow_suppression(
+                wc,
+                snap,
+                breakdown,
+                eff_buyers_5m,
+                now_ts,
+                tape_reject,
+                setup_type="stealth_accum",
+            )
+            return False
+
+        if not self._store.claim_stealth_alert_slot_sync(
+            wc.mint, self._cfg.alert_cooldown_seconds, now_ts
+        ):
+            return False
+
+        dispatched = await self._on_alert(wc, snap, breakdown)
+        if not dispatched:
+            self._store.release_stealth_alert_slot_sync(wc.mint)
+            return False
+
+        self._alerts_dispatched_count += 1
+        await self._store.persist_stealth_alert(
+            mint=wc.mint,
+            symbol=wc.symbol,
+            mcap_usd=snap.mcap,
+            score=breakdown.total_score,
+            cooldown_seconds=self._cfg.alert_cooldown_seconds,
+            now_ts=now_ts,
+        )
+        eff_1h = max(
+            snap.num_organic_buyers_1h, snap.num_net_buyers_1h, wc.accum_tape_wallets
+        )
+        await self._store.record_alert_call(
+            wc=wc,
+            snap=snap,
+            breakdown=breakdown,
+            effective_buyers_5m=eff_buyers_5m,
+            now_ts=now_ts,
+            score_version="v6.0",
+            dispatched=True,
+            suppressed_reason="",
+            setup_type="stealth_accum",
+            effective_buyers_1h=eff_1h,
+        )
+        # Keep candidate active on watch so Mode A (`🏺 [COILED BREAKOUT]`) can still fire
+        # once expansion ignites out of the stealth accumulation floor!
+        wc.stealth_alerted_mcap = snap.mcap
+        wc.entry_mcap = min(wc.entry_mcap, snap.mcap)
+        wc.armed_at_ts = 0.0
+        wc.armed_mcap = 0.0
+        wc.armed_peak_mcap = 0.0
+        wc.armed_lane = ""
+        wc.hot_until_ts = max(wc.hot_until_ts, now_ts + self._cfg.watch_hot_window_seconds)
+        await self._store.upsert_watched_candidate(wc)
+        return True
+
+    def _score_stealth_snapshot(
+        self, wc: WatchedCandidate, snap: TokenSnapshot
+    ) -> RevivalScoreBreakdown:
+        eff_1h = max(
+            snap.num_organic_buyers_1h, snap.num_net_buyers_1h, wc.accum_tape_wallets
+        )
+        holder_delta = (
+            max(0, snap.holder_count - wc.initial_holders)
+            if wc.initial_holders > 0
+            else 0
+        )
+        ret = wc.accum_retention_ratio if wc.accum_retention_ratio > 0.0 else 0.78
+        buckets = (
+            wc.stealth_active_buckets
+            if wc.stealth_active_buckets > 0
+            else self._cfg.stealth_min_active_5m_buckets
+        )
+        return compute_stealth_accumulation_score(
+            mcap_usd=snap.mcap,
+            liquidity_usd=snap.liquidity,
+            is_graduated_amm=snap.is_graduated_amm,
+            net_buy_1h_usd=snap.net_buy_1h,
+            buy_vol_5m_usd=snap.buy_vol_5m,
+            buy_vol_6h_usd=snap.buy_vol_6h,
+            sell_vol_6h_usd=snap.sell_vol_6h,
+            buy_skew_1h=snap.buy_skew_1h,
+            effective_buyers_1h=eff_1h,
+            num_net_buyers_6h=snap.num_net_buyers_6h,
+            price_change_1h=snap.price_change_1h,
+            active_5m_buckets=buckets,
+            retention_ratio=ret,
+            holder_count=snap.holder_count,
+            holder_delta=holder_delta,
+        )
+
+    def _score_coiled_snapshot(
+        self, wc: WatchedCandidate, snap: TokenSnapshot
+    ) -> RevivalScoreBreakdown:
+        vol_accel = (snap.buy_vol_5m * 12.0) / max(1.0, snap.buy_vol_1h)
+        eff_1h = max(
+            snap.num_organic_buyers_1h, snap.num_net_buyers_1h, wc.accum_tape_wallets
+        )
+        eff_5m = max(
+            snap.num_organic_buyers_5m, wc.tape_unique_buyers, snap.num_net_buyers_5m
+        )
+        holder_delta = (
+            max(0, snap.holder_count - wc.initial_holders)
+            if wc.initial_holders > 0
+            else 0
+        )
+        ret = wc.accum_retention_ratio if wc.accum_retention_ratio > 0.0 else 0.75
+        return compute_coiled_breakout_score(
+            mcap_usd=snap.mcap,
+            liquidity_usd=snap.liquidity,
+            is_graduated_amm=snap.is_graduated_amm,
+            net_buy_1h_usd=snap.net_buy_1h,
+            net_buy_5m_usd=snap.buy_vol_5m - snap.sell_vol_5m,
+            buy_skew_1h=snap.buy_skew_1h,
+            buy_skew_5m=snap.buy_skew_5m,
+            effective_buyers_1h=eff_1h,
+            effective_buyers_5m=eff_5m,
+            price_change_1h=snap.price_change_1h,
+            price_change_5m=snap.price_change_5m,
+            vol_accel_ratio=vol_accel,
+            holder_count=snap.holder_count,
+            holder_delta=holder_delta,
+            retention_ratio=ret,
+        )
+
+    def _evaluate_coiled_sniper_gates(
+        self,
+        wc: WatchedCandidate,
+        snap: TokenSnapshot,
+        breakdown: RevivalScoreBreakdown,
+        vol_accel: float,
+        eff_buyers_5m: int,
+        is_armed_window: bool = False,
+    ) -> str | None:
+        if snap.mcap < wc.entry_mcap * 0.92:
+            return "underwater_dead_cat"
+
+        pre_55m = compute_pre_pop_55m_change_pct(
+            snap.price_change_1h, snap.price_change_5m
+        )
+        if not is_armed_window:
+            if not snap.is_graduated_amm and (
+                snap.price_change_5m > self._cfg.coiled_curve_max_price_change_5m_pct
+                or snap.price_change_1h > self._cfg.coiled_curve_max_price_change_1h_pct
+            ):
+                return "uncoiled_curve_extension"
+            if pre_55m > self._cfg.coiled_max_pre_pop_55m_change_pct:
+                return "uncoiled_prior_pump"
+            if pre_55m < self._cfg.coiled_min_pre_pop_55m_change_pct:
+                return "overhead_1h_supply"
+            if snap.price_change_5m > self._cfg.coiled_max_price_change_5m_pct:
+                return "parabolic_blowoff_5m"
+            if vol_accel < self._cfg.coiled_min_vol_accel_ratio:
+                return "weak_breakout_acceleration"
+
+        eff_gate_mcap = (
+            min(snap.mcap, wc.armed_mcap)
+            if (is_armed_window and wc.armed_mcap > 0.0)
+            else snap.mcap
+        )
+
+        if eff_gate_mcap > 20000.0:
+            req_buy_5m = max(
+                self._cfg.coiled_mid_min_buy_vol_5m_usd,
+                self._cfg.coiled_mid_buy_5m_mcap_ratio * eff_gate_mcap,
+            )
+        else:
+            req_buy_5m = max(
+                self._cfg.coiled_min_buy_vol_5m_usd,
+                self._cfg.coiled_buy_5m_mcap_ratio * eff_gate_mcap,
+            )
+        if snap.buy_vol_5m < req_buy_5m:
+            return "insufficient_buy_vol"
+
+        net_buy_5m = snap.buy_vol_5m - snap.sell_vol_5m
+        req_net_5m = max(
+            self._cfg.coiled_min_net_inflow_5m_usd,
+            self._cfg.coiled_net_5m_mcap_ratio * eff_gate_mcap,
+        )
+        if net_buy_5m < req_net_5m:
+            return "insufficient_net_inflow"
+
+        req_buyers_5m = (
+            self._cfg.coiled_min_buyers_5m
+            if eff_gate_mcap <= 20000.0
+            else (
+                self._cfg.coiled_mid_buyers_5m
+                if eff_gate_mcap <= 35000.0
+                else self._cfg.coiled_high_buyers_5m
+            )
+        )
+        if eff_buyers_5m < req_buyers_5m:
+            return "insufficient_buyers"
+
+        if snap.top_holders_pct > self._cfg.sniper_max_top_holders_pct:
+            return "bundled_top_holders"
+
+        min_skew_5m = (
+            0.65
+            if eff_buyers_5m >= self._cfg.sniper_stampede_min_net_buyers
+            else (
+                max(0.68, self._cfg.coiled_min_buy_skew_5m - 0.02)
+                if is_armed_window
+                else self._cfg.coiled_min_buy_skew_5m
+            )
+        )
+        if snap.buy_skew_5m < min_skew_5m:
+            return "heavy_sell_distribution"
+
+        total_txs_5m = snap.num_buys_5m + snap.num_sells_5m
+        if (
+            total_txs_5m >= 12
+            and snap.num_traders_5m > 0
+            and (total_txs_5m / snap.num_traders_5m) > self._cfg.sniper_max_txs_per_trader_5m
+        ):
+            return "wash_bot_volume"
+
+        if breakdown.total_score < self._cfg.coiled_min_alert_score:
+            return "score_below_sniper_min"
+
+        if (
+            not is_armed_window
+            and self._cfg.coiled_max_alert_score > 0.0
+            and breakdown.total_score > self._cfg.coiled_max_alert_score
+        ):
+            return "score_above_sniper_max"
+
+        return None
 
     def _evaluate_sniper_gates(
         self,
@@ -1627,22 +3130,29 @@ class RevivalWatcher:
         effective_buyers: int,
         now_ts: float,
         reason: str,
+        setup_type: str = "revival",
     ) -> None:
-        exp = self._shadow_logged_until.get(wc.mint, 0.0)
+        shadow_key = wc.mint if setup_type == "revival" else f"{setup_type}:{wc.mint}"
+        exp = self._shadow_logged_until.get(shadow_key, 0.0)
         if now_ts < exp:
             return
         if len(self._shadow_logged_until) > 4000:
             self._shadow_logged_until = {
                 m: t for m, t in self._shadow_logged_until.items() if t > now_ts
             }
-        self._shadow_logged_until[wc.mint] = now_ts + 21600.0
+        self._shadow_logged_until[shadow_key] = now_ts + 21600.0
+        eff_1h = max(
+            snap.num_organic_buyers_1h, snap.num_net_buyers_1h, wc.accum_tape_wallets
+        )
         await self._store.record_alert_call(
             wc=wc,
             snap=snap,
             breakdown=breakdown,
             effective_buyers_5m=effective_buyers,
             now_ts=now_ts,
-            score_version="v5.6",
+            score_version="v6.0",
             dispatched=False,
             suppressed_reason=reason,
+            setup_type=setup_type,
+            effective_buyers_1h=eff_1h,
         )

@@ -185,18 +185,16 @@ async def run_scanner(cfg: ScannerConfig, dry_run: bool = False, duration_sec: f
     )
 
     logger.info(
-        "Starting Kintsugi Revival Scanner | dry_run=%s | sniper=%s (mc<=$%.0f/$%.0f, armed<=$%.0f, score>=%.0f/%.0f, hold=%.0fs) | min_age=%.0fm | watch_ttl=%.0fh/%.0fh | summary_brief=%s | db=%s | birdeye=%s | health_port=%s",
+        "Starting Kintsugi v6.0 Accumulation Scanner | dry_run=%s | revival=%s | stealth=%s (hold=%.0fs) | coiled=%s (mc<=$%.0f, hold=%.0fs) | min_age=%.0fm | watch_ttl=%.0fh | summary_brief=%s | db=%s | birdeye=%s | health_port=%s",
         dry_run,
-        cfg.sniper_mode,
-        cfg.sniper_max_mcap_organic_usd,
-        cfg.sniper_max_mcap_catalyst_usd,
-        cfg.sniper_armed_max_mcap_usd,
-        cfg.sniper_min_alert_score,
-        cfg.sniper_min_catalyst_alert_score,
+        cfg.revival_mode,
+        cfg.stealth_mode,
+        cfg.stealth_confirm_hold_seconds,
+        cfg.coiled_mode,
+        cfg.coiled_max_mcap_graduated_usd,
         cfg.sniper_confirm_hold_seconds,
         cfg.min_token_age_minutes,
         cfg.watch_ttl_seconds / 3600.0,
-        cfg.watch_catalyst_ttl_seconds / 3600.0,
         "enabled" if notifier.summary_enabled else "disabled",
         cfg.db_path,
         "enabled" if birdeye.enabled else "waiting_for_key (auto-hotloads .env)",
@@ -232,7 +230,11 @@ async def run_scanner(cfg: ScannerConfig, dry_run: bool = False, duration_sec: f
                     await discovery.run_birdeye_sweep_once()
                 except Exception as exc:
                     logger.warning("Birdeye sweep error: %s", type(exc).__name__)
-                use_turbo = catalyst.is_turbo_active() and await birdeye.can_turbo_sweep()
+                use_turbo = (
+                    cfg.revival_mode
+                    and catalyst.is_turbo_active()
+                    and await birdeye.can_turbo_sweep()
+                )
                 if use_turbo:
                     interval = cfg.birdeye_turbo_interval_sec
                 else:
@@ -250,6 +252,7 @@ async def run_scanner(cfg: ScannerConfig, dry_run: bool = False, duration_sec: f
                 waited += step
                 if (
                     birdeye.enabled
+                    and cfg.revival_mode
                     and catalyst.is_turbo_active()
                     and waited >= cfg.birdeye_turbo_interval_sec
                     and await birdeye.can_turbo_sweep()

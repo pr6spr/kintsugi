@@ -74,8 +74,14 @@ def parse_jupiter_token(item: dict[str, Any]) -> TokenSnapshot | None:
     sell_5m = _f(s5, "sellVolume")
     vol_5m = buy_5m + sell_5m
 
-    vol_1h = _f(s1, "buyVolume") + _f(s1, "sellVolume")
-    vol_6h = _f(s6, "buyVolume") + _f(s6, "sellVolume")
+    buy_1h = _f(s1, "buyVolume")
+    sell_1h = _f(s1, "sellVolume")
+    vol_1h = buy_1h + sell_1h
+
+    buy_6h = _f(s6, "buyVolume")
+    sell_6h = _f(s6, "sellVolume")
+    vol_6h = buy_6h + sell_6h
+
     vol_24h = _f(s24, "buyVolume") + _f(s24, "sellVolume")
 
     usd_price = _f(item, "usdPrice")
@@ -104,15 +110,27 @@ def parse_jupiter_token(item: dict[str, Any]) -> TokenSnapshot | None:
         sell_vol_5m=sell_5m,
         buy_organic_vol_5m=_f(s5, "buyOrganicVolume"),
         vol_1h=vol_1h,
+        buy_vol_1h=buy_1h,
+        sell_vol_1h=sell_1h,
+        buy_organic_vol_1h=_f(s1, "buyOrganicVolume"),
         vol_6h=vol_6h,
+        buy_vol_6h=buy_6h,
+        sell_vol_6h=sell_6h,
         vol_24h=vol_24h,
         num_buys_5m=_i(s5, "numBuys"),
         num_sells_5m=_i(s5, "numSells"),
         num_traders_5m=_i(s5, "numTraders"),
         num_organic_buyers_5m=_i(s5, "numOrganicBuyers"),
         num_net_buyers_5m=_i(s5, "numNetBuyers"),
+        num_buys_1h=_i(s1, "numBuys"),
+        num_sells_1h=_i(s1, "numSells"),
+        num_traders_1h=_i(s1, "numTraders"),
+        num_organic_buyers_1h=_i(s1, "numOrganicBuyers"),
+        num_net_buyers_1h=_i(s1, "numNetBuyers"),
+        num_net_buyers_6h=_i(s6, "numNetBuyers"),
         price_change_5m=_f(s5, "priceChange"),
         price_change_1h=_f(s1, "priceChange"),
+        price_change_6h=_f(s6, "priceChange"),
         price_change_24h=_f(s24, "priceChange"),
         mint_authority_disabled=True if mint_auth_disabled is None else bool(mint_auth_disabled),
         freeze_authority_disabled=True if freeze_auth_disabled is None else bool(freeze_auth_disabled),
@@ -219,13 +237,18 @@ class JupiterClient:
             )
         return events
 
-    async def get_category_5m(
-        self, category: str = "toporganicscore", limit: int = 100
+    async def get_category(
+        self, category: str = "toporganicscore", interval: str = "5m", limit: int = 100
     ) -> list[TokenSnapshot]:
-        rows = await self._get_json(f"{category}/5m", params={"limit": limit})
+        rows = await self._get_json(f"{category}/{interval}", params={"limit": limit})
         out: list[TokenSnapshot] = []
         for item in rows:
             snap = parse_jupiter_token(item)
             if snap is not None:
                 out.append(snap)
         return out
+
+    async def get_category_5m(
+        self, category: str = "toporganicscore", limit: int = 100
+    ) -> list[TokenSnapshot]:
+        return await self.get_category(category=category, interval="5m", limit=limit)

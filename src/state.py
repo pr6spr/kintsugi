@@ -28,6 +28,7 @@ class StateStore:
         self._dirty_young: dict[str, tuple[float, float]] = {}  # mint -> (created_at, eligible_at)
         self._rejected_mints: dict[str, float] = {}   # mint -> expires_at_ts
         self._alert_locks: dict[str, float] = {}      # mint -> cooldown_until_ts
+        self._stealth_alert_locks: dict[str, float] = {}  # mint -> cooldown_until_ts
         self._cu_cache: dict[str, dict[str, int]] = {}  # utc_date -> {bucket: cu}
 
     async def open(self) -> None:
@@ -50,6 +51,14 @@ class StateStore:
                 expires_at REAL NOT NULL
             );
             CREATE TABLE IF NOT EXISTS alert_locks (
+                mint TEXT PRIMARY KEY,
+                symbol TEXT NOT NULL,
+                alerted_at REAL NOT NULL,
+                cooldown_until REAL NOT NULL,
+                mcap_usd REAL NOT NULL,
+                score REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS stealth_alert_locks (
                 mint TEXT PRIMARY KEY,
                 symbol TEXT NOT NULL,
                 alerted_at REAL NOT NULL,
@@ -81,7 +90,11 @@ class StateStore:
                 source_tag TEXT NOT NULL DEFAULT 'screener',
                 og_rank INTEGER,
                 peak_organic_buyers INTEGER NOT NULL DEFAULT 0,
-                silence_verified INTEGER NOT NULL DEFAULT 0
+                silence_verified INTEGER NOT NULL DEFAULT 0,
+                coiled_candidate INTEGER NOT NULL DEFAULT 0,
+                accum_verified INTEGER NOT NULL DEFAULT 0,
+                initial_holders INTEGER NOT NULL DEFAULT 0,
+                stealth_alerted_mcap REAL NOT NULL DEFAULT 0.0
             );
             CREATE TABLE IF NOT EXISTS active_catalysts (
                 keyword TEXT PRIMARY KEY,
@@ -130,7 +143,11 @@ class StateStore:
                 og_rank INTEGER,
                 source_tag TEXT NOT NULL DEFAULT '',
                 dispatched INTEGER NOT NULL DEFAULT 1,
-                suppressed_reason TEXT NOT NULL DEFAULT ''
+                suppressed_reason TEXT NOT NULL DEFAULT '',
+                setup_type TEXT NOT NULL DEFAULT 'revival',
+                net_buy_1h REAL,
+                buy_skew_1h REAL,
+                effective_buyers_1h INTEGER
             );
             CREATE INDEX IF NOT EXISTS idx_alert_call_log_alerted_at ON alert_call_log(alerted_at);
             CREATE INDEX IF NOT EXISTS idx_alert_call_log_mint ON alert_call_log(mint);
@@ -152,6 +169,22 @@ class StateStore:
                 WHERE tape_unique_buyers > 0
                    OR (source_tag NOT LIKE 'catalyst:%' AND source_tag NOT LIKE 'runner_og:%');
                 """
+            )
+        if "coiled_candidate" not in cols:
+            await self._db.execute(
+                "ALTER TABLE watched_candidates ADD COLUMN coiled_candidate INTEGER NOT NULL DEFAULT 0;"
+            )
+        if "accum_verified" not in cols:
+            await self._db.execute(
+                "ALTER TABLE watched_candidates ADD COLUMN accum_verified INTEGER NOT NULL DEFAULT 0;"
+            )
+        if "initial_holders" not in cols:
+            await self._db.execute(
+                "ALTER TABLE watched_candidates ADD COLUMN initial_holders INTEGER NOT NULL DEFAULT 0;"
+            )
+        if "stealth_alerted_mcap" not in cols:
+            await self._db.execute(
+                "ALTER TABLE watched_candidates ADD COLUMN stealth_alerted_mcap REAL NOT NULL DEFAULT 0.0;"
             )
         # Idempotent schema migrations for alert_call_log columns
         call_cols: set[str] = set()
@@ -175,6 +208,22 @@ class StateStore:
         if "velocity_pts" not in call_cols:
             await self._db.execute(
                 "ALTER TABLE alert_call_log ADD COLUMN velocity_pts REAL;"
+            )
+        if "setup_type" not in call_cols:
+            await self._db.execute(
+                "ALTER TABLE alert_call_log ADD COLUMN setup_type TEXT NOT NULL DEFAULT 'revival';"
+            )
+        if "net_buy_1h" not in call_cols:
+            await self._db.execute(
+                "ALTER TABLE alert_call_log ADD COLUMN net_buy_1h REAL;"
+            )
+        if "buy_skew_1h" not in call_cols:
+            await self._db.execute(
+                "ALTER TABLE alert_call_log ADD COLUMN buy_skew_1h REAL;"
+            )
+        if "effective_buyers_1h" not in call_cols:
+            await self._db.execute(
+                "ALTER TABLE alert_call_log ADD COLUMN effective_buyers_1h INTEGER;"
             )
         # One-time idempotent backfill of pre-existing alert_locks into append-only alert_call_log
         async with self._db.execute("SELECT COUNT(*) FROM alert_call_log;") as cur:
@@ -244,6 +293,13 @@ class StateStore:
             async for mint, cooldown_until in cur:
                 self._alert_locks[mint] = float(cooldown_until)
 
+        async with self._db.execute(
+            "SELECT mint, cooldown_until FROM stealth_alert_locks WHERE cooldown_until > ?",
+            (now_ts,),
+        ) as cur:
+            async for mint, cooldown_until in cur:
+                self._stealth_alert_locks[mint] = float(cooldown_until)
+
     # --- Synchronous O(1) Gate Checks ---
 
     def is_young(self, mint: str, now_ts: float | None = None) -> bool:
@@ -273,6 +329,18 @@ class StateStore:
             return False
         if now >= exp:
             self._alert_locks.pop(mint, None)
+            return False
+        return True
+
+    def is_stealth_on_cooldown(self, mint: str, now_ts: float | None = None) -> bool:
+        now = now_ts if now_ts is not None else time.time()
+        if self.is_on_cooldown(mint, now):
+            return True
+        exp = self._stealth_alert_locks.get(mint)
+        if exp is None:
+            return False
+        if now >= exp:
+            self._stealth_alert_locks.pop(mint, None)
             return False
         return True
 
@@ -392,6 +460,46 @@ class StateStore:
             )
             await self._db.commit()
 
+    def claim_stealth_alert_slot_sync(
+        self, mint: str, cooldown_seconds: float, now_ts: float | None = None
+    ) -> bool:
+        now = now_ts if now_ts is not None else time.time()
+        if self.is_stealth_on_cooldown(mint, now):
+            return False
+        self._stealth_alert_locks[mint] = now + cooldown_seconds
+        return True
+
+    def release_stealth_alert_slot_sync(self, mint: str) -> None:
+        self._stealth_alert_locks.pop(mint, None)
+
+    async def persist_stealth_alert(
+        self,
+        mint: str,
+        symbol: str,
+        mcap_usd: float,
+        score: float,
+        cooldown_seconds: float,
+        now_ts: float | None = None,
+    ) -> None:
+        now = now_ts if now_ts is not None else time.time()
+        cooldown_until = self._stealth_alert_locks.get(mint, now + cooldown_seconds)
+        self._stealth_alert_locks[mint] = cooldown_until
+        if self._db is not None:
+            await self._db.execute(
+                """
+                INSERT INTO stealth_alert_locks (mint, symbol, alerted_at, cooldown_until, mcap_usd, score)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(mint) DO UPDATE SET
+                    symbol = excluded.symbol,
+                    alerted_at = excluded.alerted_at,
+                    cooldown_until = excluded.cooldown_until,
+                    mcap_usd = excluded.mcap_usd,
+                    score = excluded.score
+                """,
+                (mint, symbol, now, cooldown_until, mcap_usd, score),
+            )
+            await self._db.commit()
+
     async def record_alert_call(
         self,
         wc: WatchedCandidate,
@@ -402,6 +510,8 @@ class StateStore:
         score_version: str = "v3",
         dispatched: bool = True,
         suppressed_reason: str = "",
+        setup_type: str = "revival",
+        effective_buyers_1h: int | None = None,
     ) -> None:
         """
         Appends an immutable telemetry row for dispatched Sniper calls (`dispatched=1`) AND
@@ -411,6 +521,11 @@ class StateStore:
         if self._db is None:
             return
         now = now_ts if now_ts is not None else time.time()
+        eff_1h = (
+            effective_buyers_1h
+            if effective_buyers_1h is not None
+            else max(snap.num_organic_buyers_1h, snap.num_net_buyers_1h)
+        )
         await self._db.execute(
             """
             INSERT INTO alert_call_log (
@@ -423,7 +538,8 @@ class StateStore:
                 price_change_5m, price_change_1h,
                 holder_count, dev_balance_pct, top_holders_pct, dev_mints,
                 catalyst_echo, matched_keyword, catalyst_mint_count, og_rank, source_tag,
-                dispatched, suppressed_reason
+                dispatched, suppressed_reason,
+                setup_type, net_buy_1h, buy_skew_1h, effective_buyers_1h
             ) VALUES (
                 ?, ?, ?, ?, ?,
                 ?, ?,
@@ -434,7 +550,8 @@ class StateStore:
                 ?, ?,
                 ?, ?, ?, ?,
                 ?, ?, ?, ?, ?,
-                ?, ?
+                ?, ?,
+                ?, ?, ?, ?
             )
             """,
             (
@@ -477,6 +594,10 @@ class StateStore:
                 wc.source_tag,
                 1 if dispatched else 0,
                 suppressed_reason,
+                setup_type,
+                snap.net_buy_1h,
+                snap.buy_skew_1h,
+                eff_1h,
             ),
         )
         await self._db.commit()
@@ -493,8 +614,10 @@ class StateStore:
                 enrolled_at, expires_at, hot_until_ts, entry_mcap,
                 silence_minutes, tape_unique_buyers, catalyst_echo,
                 matched_keyword, catalyst_mint_count, source_tag,
-                og_rank, peak_organic_buyers, silence_verified
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                og_rank, peak_organic_buyers, silence_verified,
+                coiled_candidate, accum_verified, initial_holders,
+                stealth_alerted_mcap
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(mint) DO UPDATE SET
                 symbol = excluded.symbol,
                 name = excluded.name,
@@ -511,7 +634,14 @@ class StateStore:
                 source_tag = excluded.source_tag,
                 og_rank = COALESCE(excluded.og_rank, watched_candidates.og_rank),
                 peak_organic_buyers = excluded.peak_organic_buyers,
-                silence_verified = excluded.silence_verified
+                silence_verified = excluded.silence_verified,
+                coiled_candidate = excluded.coiled_candidate,
+                accum_verified = excluded.accum_verified,
+                initial_holders = CASE
+                    WHEN watched_candidates.initial_holders > 0 THEN watched_candidates.initial_holders
+                    ELSE excluded.initial_holders
+                END,
+                stealth_alerted_mcap = MAX(watched_candidates.stealth_alerted_mcap, excluded.stealth_alerted_mcap)
             """,
             (
                 wc.mint,
@@ -532,6 +662,10 @@ class StateStore:
                 wc.og_rank,
                 wc.peak_organic_buyers,
                 1 if wc.silence_verified else 0,
+                1 if wc.coiled_candidate else 0,
+                1 if wc.accum_verified else 0,
+                wc.initial_holders,
+                wc.stealth_alerted_mcap,
             ),
         )
         await self._db.commit()
@@ -569,6 +703,10 @@ class StateStore:
                 wc.og_rank,
                 wc.peak_organic_buyers,
                 1 if wc.silence_verified else 0,
+                1 if wc.coiled_candidate else 0,
+                1 if wc.accum_verified else 0,
+                wc.initial_holders,
+                wc.stealth_alerted_mcap,
             )
             for wc in candidates
         ]
@@ -581,8 +719,10 @@ class StateStore:
                 enrolled_at, expires_at, hot_until_ts, entry_mcap,
                 silence_minutes, tape_unique_buyers, catalyst_echo,
                 matched_keyword, catalyst_mint_count, source_tag,
-                og_rank, peak_organic_buyers, silence_verified
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                og_rank, peak_organic_buyers, silence_verified,
+                coiled_candidate, accum_verified, initial_holders,
+                stealth_alerted_mcap
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(mint) DO UPDATE SET
                 symbol = excluded.symbol,
                 name = excluded.name,
@@ -599,7 +739,14 @@ class StateStore:
                 source_tag = excluded.source_tag,
                 og_rank = COALESCE(excluded.og_rank, watched_candidates.og_rank),
                 peak_organic_buyers = excluded.peak_organic_buyers,
-                silence_verified = excluded.silence_verified
+                silence_verified = excluded.silence_verified,
+                coiled_candidate = excluded.coiled_candidate,
+                accum_verified = excluded.accum_verified,
+                initial_holders = CASE
+                    WHEN watched_candidates.initial_holders > 0 THEN watched_candidates.initial_holders
+                    ELSE excluded.initial_holders
+                END,
+                stealth_alerted_mcap = MAX(watched_candidates.stealth_alerted_mcap, excluded.stealth_alerted_mcap)
             """,
             rows,
         )
@@ -619,7 +766,9 @@ class StateStore:
                 enrolled_at, expires_at, hot_until_ts, entry_mcap,
                 silence_minutes, tape_unique_buyers, catalyst_echo,
                 matched_keyword, catalyst_mint_count, source_tag,
-                og_rank, peak_organic_buyers, silence_verified
+                og_rank, peak_organic_buyers, silence_verified,
+                coiled_candidate, accum_verified, initial_holders,
+                stealth_alerted_mcap
             FROM watched_candidates
             WHERE expires_at > ?
             """,
@@ -647,6 +796,10 @@ class StateStore:
                         og_rank=int(row[15]) if row[15] is not None else None,
                         peak_organic_buyers=int(row[16]),
                         silence_verified=bool(row[17]),
+                        coiled_candidate=bool(row[18]),
+                        accum_verified=bool(row[19]),
+                        initial_holders=int(row[20]),
+                        stealth_alerted_mcap=float(row[21] or 0.0),
                     )
                 )
         return out
@@ -758,6 +911,9 @@ class StateStore:
         self._young_mints = {m: t for m, t in self._young_mints.items() if t > now}
         self._rejected_mints = {m: t for m, t in self._rejected_mints.items() if t > now}
         self._alert_locks = {m: t for m, t in self._alert_locks.items() if t > now}
+        self._stealth_alert_locks = {
+            m: t for m, t in self._stealth_alert_locks.items() if t > now
+        }
         if self._db is not None:
             await self._db.execute("DELETE FROM young_mints WHERE eligible_at <= ?", (now,))
             await self._db.execute("DELETE FROM rejected_mints WHERE expires_at <= ?", (now,))

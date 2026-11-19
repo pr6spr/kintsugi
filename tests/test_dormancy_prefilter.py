@@ -15,7 +15,7 @@ async def test_sameday_lore_passes_despite_morning_launch_volume(tmp_path: Path)
     Critical edge case: Token launched 3 hours ago with $38k launch volume (still in vol_24h!),
     died completely for 2.5 hours (vol_1h == vol_5m == $650), and now wakes up at $5.2k MC.
     """
-    cfg = ScannerConfig(db_path=tmp_path / "test.sqlite")
+    cfg = ScannerConfig(db_path=tmp_path / "test.sqlite", revival_mode=True)
     store = StateStore(cfg.db_path)
     await store.open()
 
@@ -48,7 +48,7 @@ async def test_sameday_lore_passes_despite_morning_launch_volume(tmp_path: Path)
 
 @pytest.mark.asyncio
 async def test_bleeding_intraday_rug_rejected(tmp_path: Path) -> None:
-    cfg = ScannerConfig(db_path=tmp_path / "test.sqlite")
+    cfg = ScannerConfig(db_path=tmp_path / "test.sqlite", revival_mode=True)
     store = StateStore(cfg.db_path)
     await store.open()
 
@@ -79,7 +79,7 @@ async def test_bleeding_intraday_rug_rejected(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_young_slop_and_unsafe_dev_supply_rejected(tmp_path: Path) -> None:
-    cfg = ScannerConfig(db_path=tmp_path / "test.sqlite")
+    cfg = ScannerConfig(db_path=tmp_path / "test.sqlite", revival_mode=True)
     store = StateStore(cfg.db_path)
     await store.open()
 

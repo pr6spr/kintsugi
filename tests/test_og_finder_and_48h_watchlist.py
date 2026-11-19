@@ -185,7 +185,7 @@ async def test_multi_wave_og_sakura_passes_prefilter_and_alerts_via_tape_buyers(
       - At 14:29:32, 4 buyers bid $315 (MC $2,850 -> $4,100), Jupiter `num_organic_buyers_5m=0`
         while `num_traders_5m=4`, and Birdeye tape confirms 28.3m silence + 4 unique buyers!
     """
-    cfg = ScannerConfig(db_path=tmp_path / "sakura.sqlite", sniper_mode=False)
+    cfg = ScannerConfig(db_path=tmp_path / "sakura.sqlite", sniper_mode=False, revival_mode=True)
     store = StateStore(cfg.db_path)
     await store.open()
 
@@ -312,7 +312,7 @@ async def test_stale_watchlist_trimming_zero_vol_3h_cooldown_and_mcap_eviction(
     tmp_path: Path,
 ) -> None:
     db_file = tmp_path / "stale_trim.sqlite"
-    cfg = ScannerConfig(db_path=db_file, sniper_mode=False)  # default 24h cooldown > 8h TTL
+    cfg = ScannerConfig(db_path=db_file, sniper_mode=False, revival_mode=True)  # default 24h cooldown > 8h TTL
     store = StateStore(db_file)
     await store.open()
 
@@ -469,7 +469,12 @@ async def test_48h_two_tier_watchlist_hot_warm_promotion_and_sqlite_persistence(
     tmp_path: Path,
 ) -> None:
     db_file = tmp_path / "persist.sqlite"
-    cfg = ScannerConfig(db_path=db_file, sniper_mode=False, alert_cooldown_seconds=1800)
+    cfg = ScannerConfig(
+        db_path=db_file,
+        sniper_mode=False,
+        alert_cooldown_seconds=1800,
+        revival_mode=True,
+    )
     assert cfg.watch_ttl_seconds == 8.0 * 3600.0
     assert cfg.watch_catalyst_ttl_seconds == 8.0 * 3600.0
 
@@ -617,7 +622,7 @@ async def test_legacy_48h_ttl_clamping_and_parallel_jupiter_get_by_mints(
     tmp_path: Path,
 ) -> None:
     db_file = tmp_path / "clamp.sqlite"
-    cfg = ScannerConfig(db_path=db_file, sniper_mode=False)
+    cfg = ScannerConfig(db_path=db_file, sniper_mode=False, revival_mode=True)
     store = StateStore(db_file)
     await store.open()
 

@@ -51,7 +51,7 @@ async def test_multi_og_disambiguation_alerts_only_bid_winner(tmp_path: Path) ->
     5 dormant 'PEBBLES' OGs enrolled via keyword burst at $0 volume -> 0 alerts initially.
     When human buyers bid ONLY PEBBLES_2 ($2.4k -> $5.1k MC, 3 organic buyers), ONLY PEBBLES_2 alerts!
     """
-    cfg = ScannerConfig(db_path=tmp_path / "test.sqlite", sniper_mode=False)
+    cfg = ScannerConfig(db_path=tmp_path / "test.sqlite", sniper_mode=False, revival_mode=True)
     store = StateStore(cfg.db_path)
     await store.open()
 

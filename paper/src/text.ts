@@ -47,6 +47,8 @@ export function skipText(symbol: string, size: CallSize, at: { reserveBase: numb
 export interface StatusFigures {
   /** The fixed ticket per call; null when calls are sized by supply share. */
   ticketUsd: number | null;
+  /** True when fixed-ticket buys are gated against real cash on hand (`PAPER_CASH_GATE=1`). */
+  cashGate?: boolean;
   startUsd: number;
   /** With a ticket the bankroll is notional: the cash may be below zero. */
   cashUsd: number;
@@ -82,7 +84,9 @@ export function laneText(lane: LaneFigures): string {
  */
 export function statusReport(s: StatusFigures): string {
   const head = s.ticketUsd !== null
-    ? `Paper bot · ${ticket(s.ticketUsd)} per call, notional bankroll · equity ${usd(s.equityUsd)} on ${usd(s.startUsd)} · cash ${usd(s.cashUsd)}`
+    ? s.cashGate
+      ? `Paper bot · ${ticket(s.ticketUsd)} per call · equity ${usd(s.equityUsd)}${s.startUsd > 0 ? ` (${pct(s.equityUsd / s.startUsd - 1)} on ${usd(s.startUsd)})` : ''} · cash ${usd(s.cashUsd)}`
+      : `Paper bot · ${ticket(s.ticketUsd)} per call, notional bankroll · equity ${usd(s.equityUsd)} on ${usd(s.startUsd)} · cash ${usd(s.cashUsd)}`
     : `Paper bot · equity ${usd(s.equityUsd)}${s.startUsd > 0 ? ` (${pct(s.equityUsd / s.startUsd - 1)} on ${usd(s.startUsd)})` : ''} · cash ${usd(s.cashUsd)}`;
   return [
     head,

@@ -99,6 +99,89 @@ test('KintsugiReader reads only dispatched=1 rows from alert_call_log and derive
   reader.close();
 });
 
+test('Kintsugi Paper skips COILED BREAKOUT and STEALTH ACCUMULATION calls by default (PAPER_INCLUDE_COILED=0, PAPER_INCLUDE_STEALTH=0) and maps them cleanly when enabled', () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'kintsugi-coiled-paper-')), 'kintsugi.sqlite');
+  const db = new DatabaseSync(path);
+  db.exec(`
+    CREATE TABLE alert_call_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      mint TEXT NOT NULL,
+      symbol TEXT NOT NULL,
+      name TEXT NOT NULL DEFAULT '',
+      alerted_at REAL NOT NULL,
+      total_score REAL NOT NULL,
+      conviction_label TEXT NOT NULL DEFAULT '',
+      mcap_usd REAL NOT NULL,
+      usd_price REAL,
+      liquidity_usd REAL,
+      catalyst_echo INTEGER NOT NULL DEFAULT 0,
+      dispatched INTEGER NOT NULL DEFAULT 1,
+      setup_type TEXT NOT NULL DEFAULT 'revival'
+    );
+    INSERT INTO alert_call_log (mint, symbol, name, alerted_at, total_score, conviction_label, mcap_usd, usd_price, liquidity_usd, catalyst_echo, dispatched, setup_type) VALUES
+      ('RevMintpump', 'REV', 'Revival Coin', 1794600100.0, 71.2, 'HIGH CONVICTION REVIVAL', 9200.0, 9.2e-6, 4800.0, 0, 1, 'revival'),
+      ('Coiled165kMint', 'KINTSU', 'Kintsugi Gold', 1794600200.0, 74.5, 'COILED BREAKOUT', 165000.0, 0.000165, 32400.0, 0, 1, 'coiled_breakout'),
+      ('Stealth24kMint', 'QUIET', 'Quiet Floor', 1794600300.0, 72.4, 'STEALTH ACCUMULATION', 24000.0, 0.000024, 6800.0, 0, 1, 'stealth_accum');
+  `);
+  db.close();
+
+  const reader = new KintsugiReader(path);
+  const calls = reader.callsAfter(0);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[1]!.setupType, 'coiled_breakout');
+  assert.equal(laneOf(calls[1]!.convictionLabel, calls[1]!.totalScore), 'coiled breakout');
+  assert.equal(calls[2]!.setupType, 'stealth_accum');
+  assert.equal(laneOf(calls[2]!.convictionLabel, calls[2]!.totalScore), 'stealth accumulation');
+
+  // Default PAPER_INCLUDE_COILED=0 & PAPER_INCLUDE_STEALTH=0 skips both accumulation lanes:
+  const defaultFiltered = calls.filter(c => isSweetSpotCall(c, SWEET_SPOT));
+  assert.deepEqual(defaultFiltered.map(c => c.symbol), ['REV']);
+
+  // Opt-in PAPER_INCLUDE_COILED=1 includes Coiled while keeping Stealth isolated:
+  const coiledFiltered = calls.filter(c => isSweetSpotCall(c, { ...SWEET_SPOT, includeCoiled: true }));
+  assert.deepEqual(coiledFiltered.map(c => c.symbol), ['REV', 'KINTSU']);
+
+  // Opt-in PAPER_INCLUDE_STEALTH=1 includes Stealth cleanly (including 81-84.9 high-conviction Stealth scores and copycat-matched Stealth/Coiled setups):
+  const v6Rule: SweetSpotRule = { organicOnly: true, includeCoiled: true, includeStealth: true, minScore: 64.0, maxScore: 84.9 };
+  const stealthFiltered = calls.filter(c => isSweetSpotCall(c, { ...SWEET_SPOT, includeStealth: true }));
+  assert.deepEqual(stealthFiltered.map(c => c.symbol), ['REV', 'QUIET']);
+  assert.equal(isSweetSpotCall({ totalScore: 83.4, catalystEcho: true, setupType: 'stealth_accum', convictionLabel: 'STEALTH ACCUMULATION' }, v6Rule), true);
+  assert.equal(isSweetSpotCall({ totalScore: 74.2, catalystEcho: true, setupType: 'coiled_breakout', convictionLabel: 'COILED BREAKOUT' }, v6Rule), true);
+  assert.equal(isSweetSpotCall({ totalScore: 74.2, catalystEcho: true, setupType: 'revival', convictionLabel: 'HIGH CONVICTION CATALYST' }, v6Rule), false);
+  assert.equal(isSweetSpotCall({ totalScore: 82.5, catalystEcho: false, setupType: 'revival', convictionLabel: 'HIGH CONVICTION REVIVAL' }, v6Rule), false);
+  reader.close();
+});
+
+test('v6.0 $20,000 cash-gated $500 ticket trades both Stealth Accumulation and Coiled Breakout upgrade independently on the same mint', () => {
+  const V6_RULE: SweetSpotRule = { organicOnly: true, includeCoiled: true, includeStealth: true, minScore: 64.0, maxScore: 84.9 };
+  const V6_SIZING: SizingRule = { callUsd: 500, supplyPct: 2.5, cashGate: true };
+  let cash = 20_000;
+
+  const stealthCall = { alertId: 3101, callPrice: 0.000024, supply: 1_000_000_000, totalScore: 82.1, catalystEcho: true, setupType: 'stealth_accum', convictionLabel: 'STEALTH ACCUMULATION' };
+  const coiledCall = { alertId: 3102, callPrice: 0.000032, supply: 1_000_000_000, totalScore: 73.8, catalystEcho: true, setupType: 'coiled_breakout', convictionLabel: 'COILED BREAKOUT' };
+
+  assert.equal(isSweetSpotCall(stealthCall, V6_RULE), true);
+  assert.equal(isSweetSpotCall(coiledCall, V6_RULE), true);
+
+  const venueStealth = estimateVenue({ priceUsd: stealthCall.callPrice, liquidityUsd: 7_200, dexId: 'pumpswap', mint: 'QuietMint', mcapUsd: 24_000, solUsd: 80 });
+  const sz1 = sizeCall(stealthCall, venueStealth, cash, V6_SIZING, FILLS);
+  assert.equal(sz1.skip, null);
+  assert.equal(sz1.by, 'ticket');
+  assert.equal(sz1.spendUsd, 500);
+  cash -= sz1.spendUsd;
+
+  const venueCoiled = estimateVenue({ priceUsd: coiledCall.callPrice, liquidityUsd: 9_600, dexId: 'pumpswap', mint: 'QuietMint', mcapUsd: 32_000, solUsd: 80 });
+  const sz2 = sizeCall(coiledCall, venueCoiled, cash, V6_SIZING, FILLS);
+  assert.equal(sz2.skip, null);
+  assert.equal(sz2.spendUsd, 500);
+  cash -= sz2.spendUsd;
+  assert.equal(cash, 19_000);
+
+  // Cash gate skips when available cash drops below the $500 ticket:
+  const shortSz = sizeCall(coiledCall, venueCoiled, 450, V6_SIZING, FILLS);
+  assert.equal(shortSz.skip, 'cash');
+});
+
 test('2.5% supply sizing on $10,000 capital models pump.fun virtual curve impact at entry and PumpSwap depth after graduation', () => {
   const startCash = 10_000;
   const solUsd = 69.68;

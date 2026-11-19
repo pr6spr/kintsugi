@@ -9,6 +9,7 @@ import httpx
 from pydantic import SecretStr
 
 from src.models import TokenSnapshot, WatchedCandidate
+from src.scoring.coiled_score import compute_pre_pop_55m_change_pct
 from src.scoring.revival_score import RevivalScoreBreakdown
 
 logger = logging.getLogger(__name__)
@@ -67,13 +68,110 @@ def build_alert_html(
     mint = html.escape(wc.mint)
 
     age_str = format_duration_minutes(wc.age_minutes)
+    skew_pct = snap.buy_skew_5m * 100.0
+
+    if score.label == "STEALTH ACCUMULATION":
+        cohort = "Graduated Floor" if snap.is_graduated_amm else "Curve Base"
+        buyers_1h = max(
+            snap.num_organic_buyers_1h, snap.num_net_buyers_1h, wc.accum_tape_wallets
+        )
+        abs_pct = (max(0.0, snap.net_buy_1h) / max(1.0, snap.mcap)) * 100.0
+        ret_pct = (
+            wc.accum_retention_ratio
+            if wc.accum_retention_ratio > 0.0
+            else snap.buy_skew_1h
+        ) * 100.0
+        buckets = max(3, wc.stealth_active_buckets)
+        holder_delta = (
+            max(0, snap.holder_count - wc.initial_holders)
+            if wc.initial_holders > 0
+            else 0
+        )
+        holder_delta_str = f" (+{holder_delta})" if holder_delta > 0 else ""
+        lines = [
+            f"<b>🧲 KINTSUGI · [STEALTH ACCUMULATION] ${sym}</b> ({name})",
+            f"<b>Score:</b> {score.total_score:.0f}/100 | <b>Type:</b> {cohort} · {age_str}",
+            "",
+            (
+                f"<b>MCap:</b> ${snap.mcap:,.0f} "
+                f"<i>(floor box: ${wc.entry_mcap:,.0f} · Liq: ${snap.liquidity:,.0f})</i>"
+            ),
+            (
+                f"<b>1h Absorption:</b> +${max(0.0, snap.net_buy_1h):,.0f} net "
+                f"({abs_pct:.1f}% MCap · {snap.buy_skew_1h * 100.0:.0f}% buy) | "
+                f"<b>1h Buyers:</b> {buyers_1h}"
+            ),
+            (
+                f"<b>Tape Cadence:</b> {ret_pct:.0f}% retained across {buckets}x 5m buckets | "
+                f"<b>1h:</b> {snap.price_change_1h:+.1f}% | <b>5m:</b> {snap.price_change_5m:+.1f}%"
+            ),
+            (
+                f"<b>Audit:</b> Dev {snap.dev_balance_pct:.1f}% | "
+                f"TopHolders {snap.top_holders_pct:.1f}% | Holders {snap.holder_count}{holder_delta_str}"
+                + (f" | DevMints {snap.dev_mints}" if snap.dev_mints > 0 else "")
+            ),
+            "",
+            f"<code>{mint}</code>",
+            f'<a href="https://gmgn.ai/sol/token/{mint}">GMGN</a>',
+        ]
+        return "\n".join(lines)
+
+    if score.label == "COILED BREAKOUT":
+        cohort = "Graduated Floor" if snap.is_graduated_amm else "Curve Base"
+        pre_pop_55m = compute_pre_pop_55m_change_pct(
+            snap.price_change_1h, snap.price_change_5m
+        )
+        buyers_1h = max(
+            snap.num_organic_buyers_1h, snap.num_net_buyers_1h, wc.accum_tape_wallets
+        )
+        buyers_5m = max(
+            snap.num_organic_buyers_5m, wc.tape_unique_buyers, snap.num_net_buyers_5m
+        )
+        holder_delta = (
+            max(0, snap.holder_count - wc.initial_holders)
+            if wc.initial_holders > 0
+            else 0
+        )
+        holder_delta_str = f" (+{holder_delta})" if holder_delta > 0 else ""
+        stealth_floor_str = (
+            f" · 🧲 stealth floor: ${wc.stealth_alerted_mcap:,.0f}"
+            if wc.stealth_alerted_mcap > 0.0
+            else ""
+        )
+        lines = [
+            f"<b>🏺 KINTSUGI · [COILED BREAKOUT] ${sym}</b> ({name})",
+            f"<b>Score:</b> {score.total_score:.0f}/100 | <b>Type:</b> {cohort} · {age_str}",
+            "",
+            (
+                f"<b>MCap:</b> ${snap.mcap:,.0f} "
+                f"<i>(box base: ${wc.entry_mcap:,.0f}{stealth_floor_str} · Liq: ${snap.liquidity:,.0f})</i>"
+            ),
+            (
+                f"<b>1h Absorption:</b> +${max(0.0, snap.net_buy_1h):,.0f} net "
+                f"({snap.buy_skew_1h * 100.0:.0f}% buy) | <b>1h Buyers:</b> {buyers_1h} | "
+                f"<b>Pre-Pop 55m:</b> {pre_pop_55m:+.1f}%"
+            ),
+            (
+                f"<b>5m Breakout:</b> ${snap.buy_vol_5m:,.0f} buy / ${snap.sell_vol_5m:,.0f} sell "
+                f"({skew_pct:.0f}% buy) | <b>Buyers:</b> {buyers_5m} | <b>5m:</b> {snap.price_change_5m:+.1f}%"
+            ),
+            (
+                f"<b>Audit:</b> Dev {snap.dev_balance_pct:.1f}% | "
+                f"TopHolders {snap.top_holders_pct:.1f}% | Holders {snap.holder_count}{holder_delta_str}"
+                + (f" | DevMints {snap.dev_mints}" if snap.dev_mints > 0 else "")
+            ),
+            "",
+            f"<code>{mint}</code>",
+            f'<a href="https://gmgn.ai/sol/token/{mint}">GMGN</a>',
+        ]
+        return "\n".join(lines)
+
     flatline_str = format_duration_minutes(wc.silence_minutes)
     age_cohort = "Same-Day Lore" if wc.age_minutes < 1440.0 else "Dormant OG"
     if wc.og_rank is not None:
         age_cohort = f"{age_cohort} · OG #{wc.og_rank}"
 
     buyers = max(snap.num_organic_buyers_5m, wc.tape_unique_buyers)
-    skew_pct = snap.buy_skew_5m * 100.0
 
     lines = [
         f"<b>🏺 KINTSUGI · [{html.escape(score.label)}] ${sym}</b> ({name})",
@@ -121,11 +219,15 @@ def build_summary_brief_html(
     name = html.escape(snap.name or wc.name or "")
     mint = html.escape(wc.mint)
 
-    age_cohort = "Same-Day Lore" if wc.age_minutes < 1440.0 else "Dormant OG"
-    if wc.og_rank is not None:
-        age_cohort = f"{age_cohort} · OG #{wc.og_rank}"
+    if score.label in ("COILED BREAKOUT", "STEALTH ACCUMULATION"):
+        age_cohort = "Graduated Floor" if snap.is_graduated_amm else "Curve Base"
+    else:
+        age_cohort = "Same-Day Lore" if wc.age_minutes < 1440.0 else "Dormant OG"
+        if wc.og_rank is not None:
+            age_cohort = f"{age_cohort} · OG #{wc.og_rank}"
 
-    header = f"<b>🏺 KINTSUGI · [{html.escape(score.label)}] ${sym}</b>"
+    icon = "🧲" if score.label == "STEALTH ACCUMULATION" else "🏺"
+    header = f"<b>{icon} KINTSUGI · [{html.escape(score.label)}] ${sym}</b>"
     if name:
         header = f"{header} ({name})"
 

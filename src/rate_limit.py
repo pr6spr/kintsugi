@@ -57,9 +57,9 @@ class BirdeyeCuGovernor:
         self,
         store: StateStore,
         daily_total_cap: int = 80000,
-        screener_cap: int = 48000,
+        screener_cap: int = 42000,
         turbo_cap: int = 4000,
-        txs_cap: int = 28000,
+        txs_cap: int = 34000,
     ) -> None:
         self._store = store
         self._daily_total_cap = daily_total_cap
@@ -115,7 +115,7 @@ class BirdeyeCuGovernor:
         remaining_sweeps = max(1.0, avail_cu / max(1, cu_cost))
 
         paced = (remaining_sec / remaining_sweeps) * 1.05
-        return max(base_interval_sec, min(180.0, paced))
+        return max(base_interval_sec, min(215.0, paced))
 
     async def try_consume(
         self, bucket: str, cu_cost: int, now_ts: float | None = None
