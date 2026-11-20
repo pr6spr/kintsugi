@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
+import time
 from typing import Any
 from urllib.parse import urlparse
 import httpx
@@ -242,6 +243,9 @@ def build_summary_brief_html(
 
 
 class TelegramNotifier:
+    SEND_TIMEOUT = httpx.Timeout(connect=6.0, read=25.0, write=10.0, pool=6.0)
+    DEDUP_TTL_SECONDS = 600.0
+
     def __init__(
         self,
         bot_token: SecretStr,
@@ -261,7 +265,11 @@ class TelegramNotifier:
         self._prewarm_token = prewarm_token or SecretStr("")
         self._dry_run = dry_run
         self._owns_client = http_client is None
-        self._client = http_client or httpx.AsyncClient(timeout=10.0)
+        self._client = http_client or httpx.AsyncClient(
+            timeout=self.SEND_TIMEOUT,
+            limits=httpx.Limits(max_connections=6, max_keepalive_connections=4),
+        )
+        self._sent_dedup: dict[tuple[str, str], float] = {}
 
     @staticmethod
     def _validated_loopback_url(raw: str) -> str:
@@ -303,13 +311,33 @@ class TelegramNotifier:
         if self._owns_client:
             await self._client.aclose()
 
+    def _prune_dedup(self, now_ts: float) -> None:
+        if len(self._sent_dedup) > 1000:
+            self._sent_dedup = {
+                k: exp for k, exp in self._sent_dedup.items() if exp > now_ts
+            }
+
     async def _post_message(
         self,
         chat_id: str,
         text: str,
         parse_mode: str | None = None,
         reply_markup: dict[str, Any] | None = None,
+        dedup_key: str | None = None,
     ) -> bool:
+        now = time.monotonic()
+        self._prune_dedup(now)
+        if dedup_key:
+            dkey = (chat_id, dedup_key)
+            exp = self._sent_dedup.get(dkey, 0.0)
+            if now < exp:
+                logger.warning(
+                    "Suppressed duplicate Telegram send within %.0fs for key=%s",
+                    self.DEDUP_TTL_SECONDS,
+                    dedup_key,
+                )
+                return True
+
         token_val = self._token.get_secret_value()
         url = f"https://api.telegram.org/bot{token_val}/sendMessage"
         payload: dict[str, Any] = {
@@ -324,8 +352,14 @@ class TelegramNotifier:
 
         for attempt in range(3):
             try:
-                resp = await self._client.post(url, json=payload)
+                resp = await self._client.post(
+                    url, json=payload, timeout=self.SEND_TIMEOUT
+                )
                 if resp.status_code == 200:
+                    if dedup_key:
+                        self._sent_dedup[(chat_id, dedup_key)] = (
+                            time.monotonic() + self.DEDUP_TTL_SECONDS
+                        )
                     return True
                 if resp.status_code == 429:
                     retry_after = 2.0
@@ -337,15 +371,48 @@ class TelegramNotifier:
                         pass
                     await asyncio.sleep(min(10.0, retry_after))
                     continue
+                if resp.status_code in (502, 503, 504) and attempt < 2:
+                    logger.warning(
+                        "Telegram HTTP %d gateway error (attempt %d/3); retrying",
+                        resp.status_code,
+                        attempt + 1,
+                    )
+                    await asyncio.sleep(1.5 * (attempt + 1))
+                    continue
                 logger.error("Telegram HTTP %d while sending alert", resp.status_code)
                 return False
-            except httpx.HTTPError as exc:
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+                # Request never reached Telegram's server -> safe to retry without duplicate posts!
                 logger.warning(
-                    "Telegram send error (attempt %d/3): %s",
+                    "Telegram connect error before transmit (attempt %d/3): %s",
                     attempt + 1,
                     type(exc).__name__,
                 )
-                await asyncio.sleep(1.5 * (attempt + 1))
+                if attempt < 2:
+                    await asyncio.sleep(1.5 * (attempt + 1))
+            except (
+                httpx.ReadTimeout,
+                httpx.WriteTimeout,
+                httpx.RemoteProtocolError,
+            ) as exc:
+                # CRITICAL: HTTP POST /sendMessage is NOT idempotent! Once the request has been
+                # written to the socket, Telegram almost always delivers the post even if the 200 OK
+                # response times out coming back. Retrying here caused 3x duplicate channel posts!
+                if dedup_key:
+                    self._sent_dedup[(chat_id, dedup_key)] = (
+                        time.monotonic() + self.DEDUP_TTL_SECONDS
+                    )
+                logger.warning(
+                    "Telegram %s after POST transmit; NOT retrying to prevent duplicate channel post (marking delivered)",
+                    type(exc).__name__,
+                )
+                return True
+            except httpx.HTTPError as exc:
+                logger.warning(
+                    "Telegram HTTP transport error: %s",
+                    type(exc).__name__,
+                )
+                return False
 
         return False
 
@@ -375,31 +442,38 @@ class TelegramNotifier:
             logger.info("ALERT: %s (%s) MC=$%.0f Score=%.1f", snap.symbol, wc.mint, snap.mcap, score.total_score)
             return True
 
+        dedup_key = f"{score.label}:{wc.mint}"
         prewarm_task: asyncio.Task[None] | None = None
         if self._prewarm_url:
             prewarm_task = asyncio.create_task(self._prewarm_raijin(wc.mint))
 
-        main_ok = False
-        if self._chat_id:
-            main_ok = await self._post_message(
+        async def _send_main() -> bool:
+            if not self._chat_id:
+                return False
+            return await self._post_message(
                 chat_id=self._chat_id,
                 text=msg_html,
                 parse_mode="HTML",
                 reply_markup=markup,
+                dedup_key=dedup_key,
             )
 
-        summary_ok = False
-        if self._summary_chat_id and self._summary_chat_id != self._chat_id:
+        async def _send_summary() -> bool:
+            if not (self._summary_chat_id and self._summary_chat_id != self._chat_id):
+                return False
             brief_html = build_summary_brief_html(wc, snap, score)
             # Omit inline_keyboard on summary channel posts so Telegram's native
             # linked-channel -> discussion-group bridge auto-forwards every post
             # into the group as a non-bot message (triggering Rickbot & TokenScan).
-            summary_ok = await self._post_message(
+            return await self._post_message(
                 chat_id=self._summary_chat_id,
                 text=brief_html,
                 parse_mode="HTML",
                 reply_markup=None,
+                dedup_key=dedup_key,
             )
+
+        main_ok, summary_ok = await asyncio.gather(_send_main(), _send_summary())
 
         if prewarm_task is not None:
             await prewarm_task

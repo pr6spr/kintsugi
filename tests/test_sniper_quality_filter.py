@@ -700,7 +700,7 @@ async def test_v4_fixes_longuro_self_disarm_fading_hold_nicki_inflow_and_organic
     ) as cur:
         log_rows = {r[0]: r for r in await cur.fetchall()}
 
-    assert log_rows["LonguroMint"][1] == "v6.0"
+    assert log_rows["LonguroMint"][1] == "v6.1"
     assert log_rows["LonguroMint"][2] == 1
     assert log_rows["LonguroMint"][4] > 0.0
     assert log_rows["NickiZeroSellMint"][2] == 1
@@ -1683,11 +1683,11 @@ async def test_v5_3_catalyst_floor_equalization_and_below_72_catalyst_suppressio
     ) as cur:
         log_map = {r[0]: (r[1], r[2], r[3]) for r in await cur.fetchall()}
 
-    assert log_map["CatLowBuy720"] == ("v6.0", 0, "insufficient_buy_vol")
-    assert log_map["CatFourBuyers"] == ("v6.0", 0, "insufficient_buyers")
-    assert log_map["CatSub72Score"] == ("v6.0", 0, "score_below_sniper_min")
-    assert log_map["DogcoinStrongOrg"] == ("v6.0", 1, "")
-    assert log_map["HighConvCatWinner"] == ("v6.0", 1, "")
+    assert log_map["CatLowBuy720"] == ("v6.1", 0, "insufficient_buy_vol")
+    assert log_map["CatFourBuyers"] == ("v6.1", 0, "insufficient_buyers")
+    assert log_map["CatSub72Score"] == ("v6.1", 0, "score_below_sniper_min")
+    assert log_map["DogcoinStrongOrg"] == ("v6.1", 1, "")
+    assert log_map["HighConvCatWinner"] == ("v6.1", 1, "")
 
     await jup.close()
     await be.close()
@@ -1828,11 +1828,11 @@ async def test_v5_4_sub900_stairstep_block_stampede_and_mid_conviction(
     ) as cur:
         log_map = {r[0]: (r[1], r[2], r[3]) for r in await cur.fetchall()}
 
-    assert log_map["CiThinStair"] == ("v6.0", 0, "insufficient_buy_vol")
-    assert log_map["PumpcatThinStair"] == ("v6.0", 0, "insufficient_buy_vol")
-    assert log_map["VisitzThinStair"] == ("v6.0", 0, "insufficient_buy_vol")
-    assert log_map["SiStampedeWinner"] == ("v6.0", 1, "")
-    assert log_map["OptimisticConvictionWinner"] == ("v6.0", 1, "")
+    assert log_map["CiThinStair"] == ("v6.1", 0, "insufficient_buy_vol")
+    assert log_map["PumpcatThinStair"] == ("v6.1", 0, "insufficient_buy_vol")
+    assert log_map["VisitzThinStair"] == ("v6.1", 0, "insufficient_buy_vol")
+    assert log_map["SiStampedeWinner"] == ("v6.1", 1, "")
+    assert log_map["OptimisticConvictionWinner"] == ("v6.1", 1, "")
 
     await jup.close()
     await be.close()
@@ -2069,11 +2069,11 @@ async def test_v5_5_cyberleek_organic_protection_skew_tightening_and_30k_armed_c
     ) as cur:
         log_map = {r[0]: (r[1], r[2], r[3]) for r in await cur.fetchall()}
 
-    assert log_map["BrianCatalystFade"] == ("v6.0", 0, "heavy_sell_distribution")
-    assert log_map["TompearlDecayFade"] == ("v6.0", 0, "heavy_sell_distribution")
-    assert log_map["CyberleekOrgWinner"] == ("v6.0", 1, "")
-    assert log_map["OrangesWinner"] == ("v6.0", 1, "")
-    assert log_map["KimbtcBreakoutWinner"] == ("v6.0", 1, "")
+    assert log_map["BrianCatalystFade"] == ("v6.1", 0, "heavy_sell_distribution")
+    assert log_map["TompearlDecayFade"] == ("v6.1", 0, "heavy_sell_distribution")
+    assert log_map["CyberleekOrgWinner"] == ("v6.1", 1, "")
+    assert log_map["OrangesWinner"] == ("v6.1", 1, "")
+    assert log_map["KimbtcBreakoutWinner"] == ("v6.1", 1, "")
 
     await jup.close()
     await be.close()
@@ -2440,8 +2440,8 @@ async def test_v5_6_max_score_cap_and_txs_cu_trim(tmp_path: Path) -> None:
     ) as cur:
         log_map = {r[0]: (r[1], r[2], r[3]) for r in await cur.fetchall()}
 
-    assert log_map["ConwayBlowoffPreArm"] == ("v6.0", 0, "score_above_sniper_max")
-    assert log_map["SolFaucPostHoldBlowoff"] == ("v6.0", 0, "score_above_sniper_max")
+    assert log_map["ConwayBlowoffPreArm"] == ("v6.1", 0, "score_above_sniper_max")
+    assert log_map["SolFaucPostHoldBlowoff"] == ("v6.1", 0, "score_above_sniper_max")
 
     await jup.close()
     await be.close()

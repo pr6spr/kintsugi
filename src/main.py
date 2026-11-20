@@ -134,7 +134,6 @@ async def run_scanner(cfg: ScannerConfig, dry_run: bool = False, duration_sec: f
         prewarm_url=cfg.raijin_prewarm_url,
         prewarm_token=cfg.raijin_prewarm_token,
         dry_run=dry_run,
-        http_client=shared_http,
     )
 
     discovery_ref: list[DiscoveryEngine] = []
@@ -326,6 +325,7 @@ async def run_scanner(cfg: ScannerConfig, dry_run: bool = False, duration_sec: f
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         await watcher.flush_to_store()
+        await notifier.close()
         await shared_http.aclose()
         await store.close()
         logger.info("Scanner stopped cleanly.")

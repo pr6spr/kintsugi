@@ -96,7 +96,6 @@ test('the bought line names the ticket instead of the supply share', () => {
 
 /** Nothing taken on any v6.0 lane yet (a ledger before its first call, or the lane figures of an empty ledger). */
 const EMPTY_LANES: LaneFigures[] = [
-  { lane: 'stealth accumulation', calls: 0, closed: 0, meanReturn: null, hit2x: 0 },
   { lane: 'coiled breakout', calls: 0, closed: 0, meanReturn: null, hit2x: 0 },
   { lane: 'strong organic', calls: 0, closed: 0, meanReturn: null, hit2x: 0 },
   { lane: 'high conviction', calls: 0, closed: 0, meanReturn: null, hit2x: 0 },
@@ -126,7 +125,7 @@ test('/paper with the ticket: notional cash below zero, the capital at risk, the
   ].join('\n'));
   // Before the first close there is no mean; with nothing open, no cost line; both lanes still show, empty.
   assert.equal(statusReport({ ...FIGURES, closed: 0, wins: 0, realizedUsd: 0, feesUsd: 0, meanReturn: null, lanes: EMPTY_LANES, open: [], openCostUsd: 0 }).split('\n').slice(1).join('\n'),
-    'Closed 0 · wins 0 · realised +$0.00 · fees $0.00\nBy lane (2× = printed 2× the call within 3 h):\nstealth accumulation · 0 calls\ncoiled breakout · 0 calls\nstrong organic · 0 calls\nhigh conviction · 0 calls\nOpen 0');
+    'Closed 0 · wins 0 · realised +$0.00 · fees $0.00\nBy lane (2× = printed 2× the call within 3 h):\ncoiled breakout · 0 calls\nstrong organic · 0 calls\nhigh conviction · 0 calls\nOpen 0');
   // Cash-gated fixed ticket ($500 ticket on $20,000 real capital) shows equity + return % on startUsd:
   assert.equal(
     statusReport({ ...FIGURES, ticketUsd: 500, cashGate: true, startUsd: 20_000, cashUsd: 19_000, equityUsd: 21_500 }).split('\n')[0],
@@ -215,7 +214,7 @@ test('a call\'s lane comes from Kintsugi v6.0 accumulation labels and legacy con
   assert.equal(laneOf('STRONG ORGANIC REVIVAL', 69.0), 'strong organic');
   assert.equal(laneOf('HIGH CONVICTION REVIVAL', 73.4), 'high conviction');
   assert.equal(laneOf('', 79.6), 'high conviction');
-  assert.deepEqual([...LANES], ['stealth accumulation', 'coiled breakout', 'strong organic', 'high conviction']);
+  assert.deepEqual([...LANES], ['coiled breakout', 'strong organic', 'high conviction']);
   assert.equal(parseLane('stealth'), 'stealth accumulation');
   assert.equal(parseLane('coiled-breakout'), 'coiled breakout');
   assert.equal(parseLane('strong organic'), 'strong organic');
@@ -248,19 +247,19 @@ test('callsAfter reads dispatched=1 calls from alert_call_log and maps their Kin
   tape.close();
 });
 
-test('the ledger by lane: a position without a lane defaults to stealth accumulation, the known v6.0 lanes always show, a later lane follows', () => {
+test('the ledger by lane: a position without a lane defaults to coiled breakout, the known active lanes always show, a later lane follows', () => {
   const store = new PaperStore(':memory:');
-  assert.deepEqual(store.byLane(), EMPTY_LANES, 'an empty ledger shows both v6.0 lanes at zero');
+  assert.deepEqual(store.byLane(), EMPTY_LANES, 'an empty ledger shows active lanes at zero');
   store.insertPosition(row(1, 'closed', 500, 800));
-  store.insertPosition(row(2, 'closed', 500, 100, { lane: 'stealth accumulation', hit2xAt: null }));
-  store.insertPosition(row(3, 'closed', 500, 475, { lane: 'coiled breakout', hit2xAt: T0 + 60_000 }));
-  store.insertPosition(row(4, 'open', 500, 200, { lane: 'coiled breakout', hit2xAt: null }));
+  store.insertPosition(row(2, 'closed', 500, 100, { lane: 'coiled breakout', hit2xAt: null }));
+  store.insertPosition(row(3, 'closed', 500, 475, { lane: 'strong organic', hit2xAt: T0 + 60_000 }));
+  store.insertPosition(row(4, 'open', 500, 200, { lane: 'strong organic', hit2xAt: null }));
   store.insertPosition(row(5, 'open', 500, 0, { lane: 'pool', hit2xAt: T0 }));
   const lanes = store.byLane();
-  assert.deepEqual(lanes.map(lane => lane.lane), ['stealth accumulation', 'coiled breakout', 'strong organic', 'high conviction', 'pool']);
-  const [stealth, coiled, _strong, _high, pool] = lanes as [LaneFigures, LaneFigures, LaneFigures, LaneFigures, LaneFigures];
-  assert.deepEqual({ ...stealth, meanReturn: +stealth.meanReturn!.toFixed(12) }, { lane: 'stealth accumulation', calls: 2, closed: 2, meanReturn: +((0.6 - 0.8) / 2).toFixed(12), hit2x: 0 });
-  assert.deepEqual({ ...coiled, meanReturn: +coiled.meanReturn!.toFixed(12) }, { lane: 'coiled breakout', calls: 2, closed: 1, meanReturn: -0.05, hit2x: 1 });
+  assert.deepEqual(lanes.map(lane => lane.lane), ['coiled breakout', 'strong organic', 'high conviction', 'pool']);
+  const [coiled, strong, _high, pool] = lanes as [LaneFigures, LaneFigures, LaneFigures, LaneFigures];
+  assert.deepEqual({ ...coiled, meanReturn: +coiled.meanReturn!.toFixed(12) }, { lane: 'coiled breakout', calls: 2, closed: 2, meanReturn: +((0.6 - 0.8) / 2).toFixed(12), hit2x: 0 });
+  assert.deepEqual({ ...strong, meanReturn: +strong.meanReturn!.toFixed(12) }, { lane: 'strong organic', calls: 2, closed: 1, meanReturn: -0.05, hit2x: 1 });
   assert.deepEqual(pool, { lane: 'pool', calls: 1, closed: 0, meanReturn: null, hit2x: 1 });
   const totals = store.totals();
   assert.equal(totals.positions, lanes.reduce((sum, lane) => sum + lane.calls, 0));
@@ -283,4 +282,26 @@ test('the replay\'s per-call mean and its seeded bootstrap interval', () => {
   assert.ok(ci[0] < m && m < ci[1], `${ci} around ${m}`);
   assert.deepEqual(bootstrapMeanCi(returns), ci);
   assert.ok(ci[1] - m > m - ci[0], 'the runner stretches the upper side');
+});
+
+test('maxSupplyPct caps $500 fixed tickets at 2.5% of supply on small-cap curves while keeping full $500 on >=$25k pools', () => {
+  const v6Rule: SizingRule = { callUsd: 500, supplyPct: 2.5, maxSupplyPct: 2.5, cashGate: true };
+  assert.equal(sizedBy(v6Rule), 'ticket', 'still classified as a ticket ledger (no startRefusal)');
+
+  // 1) $67coin ($4,768 MCap curve, 1B supply, ~500M virtual base reserve): $500 would buy ~9.6% of supply;
+  //    maxSupplyPct=2.5% caps spend at ~$128 (25M tokens = 2.5% of supply)!
+  const curveVenue = { reserveBase: 500_000_000, reserveQuoteUsd: 2_200 };
+  const smallCurve = sizeCall({ callPrice: 4.768e-6, supply: 1_000_000_000 }, curveVenue, 16_000, v6Rule, FILLS);
+  assert.equal(smallCurve.skip, null);
+  assert.equal(smallCurve.by, 'ticket');
+  assert.ok(smallCurve.spendUsd > 120 && smallCurve.spendUsd < 135, `capped ~$128 curve spend: ${smallCurve.spendUsd}`);
+  const openedSmall = openPosition({ at: T0, callPrice: 4.768e-6, ...openSize(smallCurve), venue: curveVenue }, FILLS);
+  assert.ok(Math.abs(openedSmall.base - 25_000_000) < 50_000, `buys ~25M tokens (2.5% supply): ${openedSmall.base}`);
+
+  // 2) $twert ($28,899 MCap graduated AMM, 1B supply): 2.5% of supply costs > $700, so full $500 ticket applies!
+  const ammVenue = { reserveBase: 160_000_000, reserveQuoteUsd: 4_600 };
+  const midAmm = sizeCall({ callPrice: 2.8899e-5, supply: 1_000_000_000 }, ammVenue, 16_000, v6Rule, FILLS);
+  assert.equal(midAmm.skip, null);
+  assert.equal(midAmm.by, 'ticket');
+  assert.equal(midAmm.spendUsd, 500);
 });

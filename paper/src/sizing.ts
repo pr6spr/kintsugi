@@ -18,6 +18,8 @@ export interface SizingRule {
   callUsd: number;
   /** The supply share in percent (callUsd 0 only). */
   supplyPct: number;
+  /** Optional supply-share ceiling (%) on fixed tickets (`min(callUsd, maxSupplyPct% of supply)` on sub-$15k curves). */
+  maxSupplyPct?: number;
   /** Whether a call that costs more than the cash on hand is skipped. */
   cashGate: boolean;
 }
@@ -49,14 +51,28 @@ export function sizeCall(call: { callPrice: number | null; supply: number | null
   const price = call.callPrice ?? 0;
   if (!(price > 0)) return { skip: 'no call price', by, tokens: 0, spendUsd: 0 };
   let tokens: number;
+  let spendUsd: number;
   if (by === 'ticket') {
+    spendUsd = rule.callUsd;
+    if (
+      rule.maxSupplyPct !== undefined &&
+      rule.maxSupplyPct > 0 &&
+      call.supply !== null &&
+      call.supply > 0
+    ) {
+      const capTokens = (call.supply * rule.maxSupplyPct) / 100;
+      const capSpend = spendForTokens(capTokens, price, fills, venue.reserveBase);
+      if (Number.isFinite(capSpend) && capSpend > 0 && capSpend < spendUsd) {
+        spendUsd = Math.round(capSpend * 100) / 100;
+      }
+    }
     // What reaches the pool once slippage and the fee are taken, at the call price: openPosition's fill without a pool.
-    tokens = rule.callUsd * (1 - fills.feeBps / 10_000) / (1 + fills.slippageBps / 10_000) / price;
+    tokens = spendUsd * (1 - fills.feeBps / 10_000) / (1 + fills.slippageBps / 10_000) / price;
   } else {
     if (!(call.supply !== null && call.supply > 0)) return { skip: 'no supply', by, tokens: 0, spendUsd: 0 };
     tokens = call.supply * rule.supplyPct / 100;
+    spendUsd = spendForTokens(tokens, price, fills, venue.reserveBase);
   }
-  const spendUsd = by === 'ticket' ? rule.callUsd : spendForTokens(tokens, price, fills, venue.reserveBase);
   if (venue.reserveBase !== null && tokens >= venue.reserveBase * THIN_POOL_SHARE) return { skip: 'pool', by, tokens, spendUsd };
   if (rule.cashGate && !(spendUsd <= cash)) return { skip: 'cash', by, tokens, spendUsd };
   return { skip: null, by, tokens, spendUsd };

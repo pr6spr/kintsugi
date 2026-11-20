@@ -163,13 +163,13 @@ class ScannerConfig(BaseModel):
     sniper_tape_buyer_poll_cooldown_sec: float = 20.0
     sniper_tape_buyer_min_buy_vol_usd: float = 600.0
 
-    # Coiled Breakout Mode ([COILED BREAKOUT] — Accumulation Base -> 5m Expansion up to $250k)
+    # Coiled Breakout Mode ([COILED BREAKOUT] — Accumulation Base -> 5m Expansion, <=$32k Sniper Cap)
     coiled_mode: bool = True
     coiled_ingest_max_mcap_usd: float = 250000.0
-    coiled_max_mcap_graduated_usd: float = 250000.0
-    coiled_armed_max_mcap_graduated_usd: float = 300000.0
+    coiled_max_mcap_graduated_usd: float = 32000.0
+    coiled_armed_max_mcap_graduated_usd: float = 45000.0
     coiled_watch_evict_mcap_usd: float = 310000.0
-    coiled_max_mcap_curve_usd: float = 35000.0
+    coiled_max_mcap_curve_usd: float = 32000.0
     coiled_armed_max_mcap_curve_usd: float = 45000.0
     coiled_min_graduated_liquidity_usd: float = 4500.0
     coiled_min_graduated_liq_mcap_ratio: float = 0.08
@@ -205,10 +205,11 @@ class ScannerConfig(BaseModel):
     coiled_mid_buy_5m_mcap_ratio: float = 0.025
     coiled_min_net_inflow_5m_usd: float = 450.0
     coiled_net_5m_mcap_ratio: float = 0.010
-    coiled_min_buyers_5m: int = 4
-    coiled_mid_buyers_5m: int = 6
-    coiled_high_buyers_5m: int = 10
+    coiled_min_buyers_5m: int = 11
+    coiled_mid_buyers_5m: int = 11
+    coiled_high_buyers_5m: int = 12
     coiled_min_buy_skew_5m: float = 0.70
+    coiled_max_buy_skew_5m: float = 0.90
     coiled_min_retention_ratio: float = 0.65
     coiled_max_single_wallet_share: float = 0.60
     coiled_min_tape_span_seconds: float = 720.0
@@ -216,8 +217,8 @@ class ScannerConfig(BaseModel):
     coiled_min_alert_score: float = 64.0
     coiled_max_alert_score: float = 80.9
 
-    # Pre-Breakout Stealth Accumulation Mode (🧲 [STEALTH ACCUMULATION] — Quiet Floor Absorption)
-    stealth_mode: bool = True
+    # Pre-Breakout Stealth Accumulation Mode (🧲 [STEALTH ACCUMULATION] — paused by default; enable via STEALTH_MODE=true)
+    stealth_mode: bool = False
     stealth_max_mcap_graduated_usd: float = 250000.0
     stealth_max_mcap_curve_usd: float = 25000.0
     stealth_min_curve_holders: int = 60
@@ -422,12 +423,12 @@ class ScannerConfig(BaseModel):
             ),
             coiled_mode=_env_bool("COILED_MODE", True),
             coiled_ingest_max_mcap_usd=_env_float("COILED_INGEST_MAX_MCAP_USD", 250000.0),
-            coiled_max_mcap_graduated_usd=_env_float("COILED_MAX_MCAP_GRADUATED_USD", 250000.0),
+            coiled_max_mcap_graduated_usd=_env_float("COILED_MAX_MCAP_GRADUATED_USD", 32000.0),
             coiled_armed_max_mcap_graduated_usd=_env_float(
-                "COILED_ARMED_MAX_MCAP_GRADUATED_USD", 300000.0
+                "COILED_ARMED_MAX_MCAP_GRADUATED_USD", 45000.0
             ),
             coiled_watch_evict_mcap_usd=_env_float("COILED_WATCH_EVICT_MCAP_USD", 310000.0),
-            coiled_max_mcap_curve_usd=_env_float("COILED_MAX_MCAP_CURVE_USD", 35000.0),
+            coiled_max_mcap_curve_usd=_env_float("COILED_MAX_MCAP_CURVE_USD", 32000.0),
             coiled_armed_max_mcap_curve_usd=_env_float(
                 "COILED_ARMED_MAX_MCAP_CURVE_USD", 45000.0
             ),
@@ -505,10 +506,11 @@ class ScannerConfig(BaseModel):
             ),
             coiled_min_net_inflow_5m_usd=_env_float("COILED_MIN_NET_INFLOW_5M_USD", 450.0),
             coiled_net_5m_mcap_ratio=_env_float("COILED_NET_5M_MCAP_RATIO", 0.010),
-            coiled_min_buyers_5m=_env_int("COILED_MIN_BUYERS_5M", 4),
-            coiled_mid_buyers_5m=_env_int("COILED_MID_BUYERS_5M", 6),
-            coiled_high_buyers_5m=_env_int("COILED_HIGH_BUYERS_5M", 10),
+            coiled_min_buyers_5m=_env_int("COILED_MIN_BUYERS_5M", 11),
+            coiled_mid_buyers_5m=_env_int("COILED_MID_BUYERS_5M", 11),
+            coiled_high_buyers_5m=_env_int("COILED_HIGH_BUYERS_5M", 12),
             coiled_min_buy_skew_5m=_env_float("COILED_MIN_BUY_SKEW_5M", 0.70),
+            coiled_max_buy_skew_5m=_env_float("COILED_MAX_BUY_SKEW_5M", 0.90),
             coiled_min_retention_ratio=_env_float("COILED_MIN_RETENTION_RATIO", 0.65),
             coiled_max_single_wallet_share=_env_float("COILED_MAX_SINGLE_WALLET_SHARE", 0.60),
             coiled_min_tape_span_seconds=_env_float("COILED_MIN_TAPE_SPAN_SECONDS", 720.0),
@@ -517,7 +519,7 @@ class ScannerConfig(BaseModel):
             ),
             coiled_min_alert_score=_env_float("COILED_MIN_ALERT_SCORE", 64.0),
             coiled_max_alert_score=_env_float("COILED_MAX_ALERT_SCORE", 80.9),
-            stealth_mode=_env_bool("STEALTH_MODE", True),
+            stealth_mode=_env_bool("STEALTH_MODE", False),
             stealth_max_mcap_graduated_usd=_env_float(
                 "STEALTH_MAX_MCAP_GRADUATED_USD", 250000.0
             ),

@@ -78,8 +78,15 @@ def compute_coiled_breakout_score(
     accel_pts = 5.0 * min(1.0, max(0.0, vol_accel_ratio - 1.2) / 3.2)
     velocity_pts = impulse_pts + accel_pts
 
+    # Healthy 2-way market skew peaks at 72%-86% (8.0 pts) and tapers above 88% (4.0 pts at 100%)
+    # so 1-sided bot/wash buy-only spikes (0/6 >= 1.5x in v6.0) never outscore real 2-way flow.
     blended_skew = 0.60 * buy_skew_1h + 0.40 * buy_skew_5m
-    skew_pts = 8.0 * max(0.0, min(1.0, (blended_skew - 0.55) / 0.36))
+    if blended_skew <= 0.86:
+        skew_pts = 8.0 * max(0.0, min(1.0, (blended_skew - 0.55) / 0.25))
+    elif blended_skew <= 0.88:
+        skew_pts = 8.0
+    else:
+        skew_pts = max(4.0, 8.0 - 4.0 * min(1.0, (blended_skew - 0.88) / 0.12))
 
     if is_graduated_amm:
         liq_ratio = liquidity_usd / max(1.0, mcap_usd)

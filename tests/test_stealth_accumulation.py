@@ -28,10 +28,14 @@ async def test_v60_default_config_suppresses_flatline_revival_and_dedicates_bird
 ) -> None:
     default_cfg = ScannerConfig(db_path=tmp_path / "v60_all_modes.sqlite")
     assert default_cfg.revival_mode is True
-    assert default_cfg.stealth_mode is True
+    assert default_cfg.stealth_mode is False
     assert default_cfg.coiled_mode is True
 
-    cfg = ScannerConfig(db_path=tmp_path / "v60_default.sqlite", revival_mode=False)
+    cfg = ScannerConfig(
+        db_path=tmp_path / "v60_default.sqlite",
+        revival_mode=False,
+        stealth_mode=True,
+    )
     assert cfg.revival_mode is False
     assert cfg.stealth_mode is True
     assert cfg.coiled_mode is True
@@ -233,7 +237,7 @@ def test_stealth_score_is_mcap_neutral_across_12k_curve_24k_amm_and_180k_amm() -
 async def test_verify_stealth_accumulation_tape_enforces_spaced_buckets_retention_whale_sybil_and_wick_guards(
     tmp_path: Path,
 ) -> None:
-    cfg = ScannerConfig(db_path=tmp_path / "stealth_tape.sqlite")
+    cfg = ScannerConfig(db_path=tmp_path / "stealth_tape.sqlite", stealth_mode=True)
     store = StateStore(cfg.db_path)
     await store.open()
 
@@ -441,7 +445,7 @@ async def test_two_stage_upgrade_lifecycle_stealth_to_coiled_copycat_resilience_
     tmp_path: Path,
 ) -> None:
     db_file = tmp_path / "two_stage_upgrade.sqlite"
-    cfg = ScannerConfig(db_path=db_file)
+    cfg = ScannerConfig(db_path=db_file, revival_mode=False, stealth_mode=True)
     store = StateStore(db_file)
     await store.open()
 
@@ -669,8 +673,8 @@ async def test_two_stage_upgrade_lifecycle_stealth_to_coiled_copycat_resilience_
         num_buys_5m=18,
         num_sells_5m=4,
         num_traders_5m=14,
-        num_organic_buyers_5m=10,
-        num_net_buyers_5m=9,
+        num_organic_buyers_5m=12,
+        num_net_buyers_5m=11,
         num_organic_buyers_1h=19,
         num_net_buyers_1h=17,
         price_change_5m=21.5,
@@ -705,8 +709,8 @@ async def test_two_stage_upgrade_lifecycle_stealth_to_coiled_copycat_resilience_
     ) as cur:
         logged = [(str(r[0]), str(r[1]), int(r[2]), float(r[3])) for r in await cur.fetchall()]
     assert logged == [
-        ("stealth_accum", "v6.0", 1, 24_300.0),
-        ("coiled_breakout", "v6.0", 1, 31_800.0),
+        ("stealth_accum", "v6.1", 1, 24_300.0),
+        ("coiled_breakout", "v6.1", 1, 31_800.0),
     ]
 
     await http_client.aclose()
@@ -717,7 +721,13 @@ async def test_two_stage_upgrade_lifecycle_stealth_to_coiled_copycat_resilience_
 async def test_mid_hold_stealth_erupting_into_breakout_hands_off_immediately_to_coiled_breakout(
     tmp_path: Path,
 ) -> None:
-    cfg = ScannerConfig(db_path=tmp_path / "mid_hold_handoff.sqlite")
+    cfg = ScannerConfig(
+        db_path=tmp_path / "mid_hold_handoff.sqlite",
+        revival_mode=False,
+        stealth_mode=True,
+        coiled_max_mcap_graduated_usd=250_000.0,
+        coiled_armed_max_mcap_graduated_usd=300_000.0,
+    )
     store = StateStore(cfg.db_path)
     await store.open()
 

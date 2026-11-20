@@ -58,7 +58,12 @@ const store = new PaperStore(cfg.dbPath);
 const scanner = new KintsugiReader(cfg.scannerDbPath);
 const tg = new TelegramApi(cfg.telegramBotToken, log);
 const fills = { feeBps: cfg.feeBps, slippageBps: cfg.slippageBps };
-const sizing = { callUsd: cfg.callUsd, supplyPct: cfg.supplyPct, cashGate: cfg.cashGate };
+const sizing = {
+  callUsd: cfg.callUsd,
+  supplyPct: cfg.supplyPct,
+  maxSupplyPct: cfg.maxSupplyPct,
+  cashGate: cfg.cashGate,
+};
 const sweetSpot: SweetSpotRule = {
   organicOnly: cfg.organicOnly,
   includeCoiled: cfg.includeCoiled,

@@ -46,7 +46,7 @@ if (!(callUsd >= 0)) {
 }
 
 const minScore = num('PAPER_MIN_SCORE', 64.0);
-const maxScore = num('PAPER_MAX_SCORE', 84.9);
+const maxScore = num('PAPER_MAX_SCORE', 80.9);
 if (!(maxScore >= minScore)) {
   throw new Error('PAPER_MAX_SCORE must be >= PAPER_MIN_SCORE');
 }
@@ -68,12 +68,14 @@ export const paperConfig = {
   cashGate: num('PAPER_CASH_GATE', 1) !== 0,
   /** Target percentage of each sweet-spot token's total supply when `callUsd == 0`. */
   supplyPct: num('PAPER_SUPPLY_PCT', 2.5),
+  /** Caps fixed-ticket spend on small-cap curves at `maxSupplyPct`% of supply (`min(callUsd, 2.5% supply)`). */
+  maxSupplyPct: num('PAPER_MAX_SUPPLY_PCT', 2.5),
   /** Blocks legacy Catalyst Revival calls (`catalyst_echo == 1` on `revival`); copycat-matched Accumulation calls stay allowed. */
   organicOnly: num('PAPER_ORGANIC_ONLY', 1) !== 0,
   /** Trades Mode A (`🏺 [COILED BREAKOUT]`, `<= $250k` MCap) by default in v6.0 (`PAPER_INCLUDE_COILED=1`). */
   includeCoiled: num('PAPER_INCLUDE_COILED', 1) !== 0,
-  /** Trades Mode B (`🧲 [STEALTH ACCUMULATION]`, `<= $250k` MCap) by default in v6.0 (`PAPER_INCLUDE_STEALTH=1`). */
-  includeStealth: num('PAPER_INCLUDE_STEALTH', 1) !== 0,
+  /** Stealth Accumulation calls are paused by default (`PAPER_INCLUDE_STEALTH=0`). */
+  includeStealth: num('PAPER_INCLUDE_STEALTH', 0) !== 0,
   minScore,
   maxScore,
   /** First start only: 0 starts after the newest existing alert so historical calls are not replayed. */

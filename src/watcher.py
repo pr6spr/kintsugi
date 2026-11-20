@@ -990,6 +990,11 @@ class RevivalWatcher:
             if matched
             else self._cfg.min_buy_volume_5m_usd
         )
+        tape_silence_min_buy = (
+            max(req_stage1_buy, self._cfg.sniper_tape_buyer_min_buy_vol_usd)
+            if self._cfg.sniper_mode
+            else req_stage1_buy
+        )
         prior_55m_enr = max(0.0, snap.vol_1h - snap.vol_5m)
         prior_23h_enr = max(0.0, snap.vol_24h - snap.vol_1h)
         is_multi_wave_enr = (
@@ -1024,11 +1029,11 @@ class RevivalWatcher:
             silence_min = 0.0
             tape_buyers = 0
             silence_verified = False
-        elif snap.buy_vol_5m < req_stage1_buy and jup_zero_prior and inferred_sil >= req_sil_enr:
+        elif snap.buy_vol_5m < tape_silence_min_buy and jup_zero_prior and inferred_sil >= req_sil_enr:
             silence_min = inferred_sil
             tape_buyers = 0
             silence_verified = True
-        elif self._cfg.sniper_mode and snap.buy_vol_5m < req_stage1_buy:
+        elif self._cfg.sniper_mode and snap.buy_vol_5m < tape_silence_min_buy:
             silence_min = 0.0
             tape_buyers = 0
             silence_verified = False
@@ -1586,9 +1591,31 @@ class RevivalWatcher:
         wallet_tape_unavailable = not self._birdeye.enabled
 
         # Case A: Candidate was lazily enrolled at 0 CUs (`silence_verified == False`)
-        # -> verify flatline silence on its first real wakeup, then latch `silence_verified = True`.
+        # -> verify flatline silence on its first real wakeup (>= $600 in Sniper mode), then latch `silence_verified = True`.
         if not wc.silence_verified:
-            if self._birdeye.enabled or self._rpc.enabled:
+            if (
+                self._cfg.sniper_mode
+                and snap.buy_vol_5m < self._cfg.sniper_tape_buyer_min_buy_vol_usd
+            ):
+                age_now_q = wc.current_age_minutes(now_ts)
+                p55 = max(0.0, snap.vol_1h - snap.vol_5m)
+                p23 = max(0.0, snap.vol_24h - snap.vol_1h)
+                mw = age_now_q >= 1440.0 and p23 > self._cfg.older_prior_day_max_vol_usd
+                jup_quiet = p55 <= self._cfg.min_meaningful_swap_usd and (
+                    age_now_q < 1440.0 or mw or p23 <= self._cfg.min_meaningful_swap_usd
+                )
+                inf_sil = 55.0 if (age_now_q < 1440.0 or mw) else min(age_now_q, 1380.0)
+                req_sil_q = _required_silence_minutes(
+                    age_now_q, self._cfg, wc.catalyst_echo, mw
+                )
+                if jup_quiet and inf_sil >= req_sil_q:
+                    wc.silence_verified = True
+                    wc.silence_minutes = inf_sil
+                    wallet_tape_unavailable = True
+                    await self._store.upsert_watched_candidate(wc)
+                else:
+                    return False
+            elif self._birdeye.enabled or self._rpc.enabled:
                 if (now_ts - wc.last_tape_check_ts) < 15.0:
                     return False
                 age_now = wc.current_age_minutes(now_ts)
@@ -1873,7 +1900,7 @@ class RevivalWatcher:
             breakdown=breakdown,
             effective_buyers_5m=effective_buyers,
             now_ts=now_ts,
-            score_version="v6.0" if self._cfg.sniper_mode else "v2",
+            score_version="v6.1" if self._cfg.sniper_mode else "v2",
             dispatched=True,
             suppressed_reason="",
             setup_type="revival",
@@ -1942,22 +1969,23 @@ class RevivalWatcher:
         is_armed_window = wc.armed_at_ts > 0.0 and (now_ts - wc.armed_at_ts) <= 180.0
 
         if is_ungraduated_curve:
-            max_mc = (
-                self._cfg.coiled_armed_max_mcap_curve_usd
-                if is_armed_window
-                else self._cfg.coiled_max_mcap_curve_usd
+            stage1_coiled_max_mc = max(
+                self._cfg.coiled_max_mcap_curve_usd,
+                self._cfg.coiled_armed_max_mcap_curve_usd,
+                35000.0,
             )
         elif is_graduated:
-            max_mc = (
+            stage1_coiled_max_mc = max(
+                self._cfg.coiled_ingest_max_mcap_usd,
                 self._cfg.coiled_armed_max_mcap_graduated_usd
                 if is_armed_window
-                else self._cfg.coiled_max_mcap_graduated_usd
+                else self._cfg.coiled_max_mcap_graduated_usd,
             )
         else:
             return False
 
-        if snap.mcap < self._cfg.min_market_cap_usd or snap.mcap > max_mc:
-            if is_armed_window and snap.mcap > max_mc:
+        if snap.mcap < self._cfg.min_market_cap_usd or snap.mcap > stage1_coiled_max_mc:
+            if is_armed_window and snap.mcap > stage1_coiled_max_mc:
                 wc.armed_at_ts = 0.0
                 wc.armed_mcap = 0.0
                 wc.armed_peak_mcap = 0.0
@@ -2050,6 +2078,7 @@ class RevivalWatcher:
                 "heavy_sell_distribution",
                 "bundled_top_holders",
                 "underwater_dead_cat",
+                "mcap_above_sniper_cap",
                 "meteora_pool",
             ):
                 wc.armed_at_ts = 0.0
@@ -2258,7 +2287,7 @@ class RevivalWatcher:
             breakdown=breakdown,
             effective_buyers_5m=eff_buyers_5m,
             now_ts=now_ts,
-            score_version="v6.0",
+            score_version="v6.1",
             dispatched=True,
             suppressed_reason="",
             setup_type="coiled_breakout",
@@ -2701,7 +2730,7 @@ class RevivalWatcher:
             breakdown=breakdown,
             effective_buyers_5m=eff_buyers_5m,
             now_ts=now_ts,
-            score_version="v6.0",
+            score_version="v6.1",
             dispatched=True,
             suppressed_reason="",
             setup_type="stealth_accum",
@@ -2857,8 +2886,31 @@ class RevivalWatcher:
         if eff_buyers_5m < req_buyers_5m:
             return "insufficient_buyers"
 
+        max_coiled_sniper_mc = (
+            (
+                self._cfg.coiled_armed_max_mcap_curve_usd
+                if is_armed_window
+                else self._cfg.coiled_max_mcap_curve_usd
+            )
+            if not snap.is_graduated_amm
+            else (
+                self._cfg.coiled_armed_max_mcap_graduated_usd
+                if is_armed_window
+                else self._cfg.coiled_max_mcap_graduated_usd
+            )
+        )
+        if snap.mcap > max_coiled_sniper_mc:
+            return "mcap_above_sniper_cap"
+
         if snap.top_holders_pct > self._cfg.sniper_max_top_holders_pct:
             return "bundled_top_holders"
+
+        if (
+            not is_armed_window
+            and self._cfg.coiled_max_buy_skew_5m < 1.0
+            and snap.buy_skew_5m > self._cfg.coiled_max_buy_skew_5m
+        ):
+            return "one_sided_thin_skew"
 
         min_skew_5m = (
             0.65
@@ -3150,7 +3202,7 @@ class RevivalWatcher:
             breakdown=breakdown,
             effective_buyers_5m=effective_buyers,
             now_ts=now_ts,
-            score_version="v6.0",
+            score_version="v6.1",
             dispatched=False,
             suppressed_reason=reason,
             setup_type=setup_type,

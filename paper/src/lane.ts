@@ -1,12 +1,11 @@
 /**
- * Kintsugi v6.0 paper ledger lanes (Accumulation + Organic Revival):
- * - `stealth accumulation`: 🧲 [STEALTH ACCUMULATION] (65.0-84.9)
+ * Kintsugi v6.0 active paper ledger lanes (Coiled Breakout + Organic Revival):
  * - `coiled breakout`:      🏺 [COILED BREAKOUT] (64.0-80.9)
  * - `strong organic`:       🏺 [STRONG ORGANIC REVIVAL] (64.0-69.9)
  * - `high conviction`:      🏺 [HIGH CONVICTION REVIVAL] (70.0-80.9)
+ * (`stealth accumulation` remains recognized in `laneOf` / `parseLane` when `STEALTH_MODE=true`.)
  */
 export const LANES: readonly string[] = [
-  'stealth accumulation',
   'coiled breakout',
   'strong organic',
   'high conviction',
