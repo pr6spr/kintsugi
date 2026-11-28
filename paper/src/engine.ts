@@ -25,8 +25,9 @@
  */
 
 export type Mode = 'normal' | 'conviction';
-export type RungSizing = 'owed' | 'owed+share';
+export type RungSizing = 'owed' | 'owed+share' | 'share';
 export interface Rung { id: string; multiple: number; shareBps: number; sizing: RungSizing }
+export interface EarlyRungConfig { multiple: number; shareBps: number }
 
 export interface Profile {
   mode: Mode;
@@ -75,6 +76,31 @@ export const CONVICTION: Profile = Object.freeze({
 
 export function profileOf(mode: Mode): Profile { return mode === 'conviction' ? CONVICTION : NORMAL; }
 
+function earlyRungId(multiple: number): string {
+  return `r${String(Math.round(multiple * 100) / 100).replace('.', '_')}`;
+}
+
+/** Returns the effective ladder profile for `state`, prepending an optional fixed cost-derisk rung in Normal mode. */
+export function effectiveProfile(state: Pick<EngineState, 'mode' | 'earlyRung'>): Profile {
+  const base = profileOf(state.mode);
+  const early = state.earlyRung;
+  if (
+    state.mode !== 'normal' ||
+    !early ||
+    !(early.multiple > 1 && early.multiple < 2.5) ||
+    !(early.shareBps > 0 && early.shareBps <= 9_000)
+  ) {
+    return base;
+  }
+  const prepended: Rung = {
+    id: earlyRungId(early.multiple),
+    multiple: early.multiple,
+    shareBps: Math.round(early.shareBps),
+    sizing: 'share',
+  };
+  return { ...base, rungs: [prepended, ...base.rungs] };
+}
+
 /** Hopper's constants for the rules below (file:line in the header's sources). */
 export const RULES = Object.freeze({
   dustRungBps: 25,
@@ -115,6 +141,14 @@ export interface OwnerRules {
    */
   profitLock: boolean;
   runnerTrail: boolean;
+  /** Optional fixed partial cost-derisk rung below 2.5x (e.g. 1.9x selling 40%); 0/undefined = legacy Hopper profile. */
+  earlyRungMultiple?: number;
+  earlyRungShareBps?: number;
+  /** Dead-tape DOA invalidation window in minutes (default 30) and max peak multiple (default 1.15). */
+  doaMinutes?: number;
+  doaMaxPeakMult?: number;
+  /** Optional one-shot +90m time-stop grace extension when spot >= +pct% and netFlow > 0 (0/undefined = off). */
+  timeStopExtendMinGainPct?: number;
 }
 
 export interface DexSample {
@@ -198,6 +232,10 @@ export interface EngineState {
   venue: Venue;
   hit2xAt: number | null;
   timeStopDone: boolean;
+  /** Whether the one-shot +90m green-flow time-stop grace extension has been granted. */
+  timeStopExtended?: boolean;
+  /** Optional fixed cost-derisk rung below 2.5x for Normal mode. */
+  earlyRung?: EarlyRungConfig | null;
   lock: LockState;
   trail: null | { venueHigh: number; dexHigh: number | null; step: number; belowSince: number | null; confirms: number[]; lastStepAt: number | null; lastDexBelowAt: number | null };
   crash: { prints: Array<[number, number]>; heldUntil: number; heldPrice: number | null };
@@ -261,7 +299,7 @@ export function spendForTokens(tokens: number, callPrice: number, fills: FillMod
  * cost; with `spendUsd`, spends that much all-in (constant product when the reserve is known). The ladder is created
  * at once and rests from the next resting tick.
  */
-export function openPosition(input: { at: number; callPrice: number; spendUsd?: number; tokens?: number; mode?: Mode; venue?: Venue }, fills: FillModel): EngineState {
+export function openPosition(input: { at: number; callPrice: number; spendUsd?: number; tokens?: number; mode?: Mode; venue?: Venue; earlyRung?: EarlyRungConfig | null }, fills: FillModel): EngineState {
   const venue = input.venue ?? { reserveBase: null, reserveQuoteUsd: null };
   let tokens: number;
   let spend: number;
@@ -278,6 +316,7 @@ export function openPosition(input: { at: number; callPrice: number; spendUsd?: 
     mode: input.mode ?? 'normal', openedAt: input.at, callPrice: input.callPrice, costUsd: spend, avgCost: spend / tokens,
     base: tokens, live: tokens, realisedNet: 0, netFlow: 0, deadTapeDone: false, rungFills: [], resting: [], peak: 0, seeded: false, lastSpot: input.callPrice, lastSpotAt: input.at, lastAssessAt: input.at,
     nextTickAt: input.at + RULES.assessMs, venue: { ...venue }, hit2xAt: null, timeStopDone: false,
+    ...(input.earlyRung ? { earlyRung: { ...input.earlyRung } } : {}),
     lock: { stop: null, placedAt: 0, pending: null, tokens: 0, resize: null, leaveAt: null, fired: false, frozen: false }, trail: null,
     crash: { prints: [], heldUntil: 0, heldPrice: null }, dump: { prev: null, liqAnchor: null, anchorPrice: null, candidateAt: null, cooldownUntil: 0 },
     exitLockoutUntil: 0, replanAts: [], wake: { high: input.callPrice, mark: null }, closed: false,
@@ -350,7 +389,7 @@ const standing = (state: EngineState): Resting[] => state.resting.filter(rung =>
  * a new one rests from the next resting tick.
  */
 export function replan(state: EngineState, spot: number, at: number): void {
-  const profile = profileOf(state.mode);
+  const profile = effectiveProfile(state);
   const { spent, sizeBps } = ladderProgress(state, profile);
   const resting = new Map(standing(state).map(rung => [rung.id, rung]));
   let available = Math.max(0, state.live - floorTokens(state, profile));
@@ -362,6 +401,16 @@ export function replan(state: EngineState, spot: number, at: number): void {
   for (const rung of profile.rungs) {
     if (spent.has(rung.id)) continue;
     const trigger = state.avgCost * rung.multiple;
+    if (rung.sizing === 'share') {
+      if (crossed(rung)) { owedPlan.set(rung.id, { tokens: 0, crossed: true }); continue; }
+      const plannedShare = Math.min(state.base * bps(sizeBps.get(rung.id) ?? rung.shareBps), owedAvailable);
+      owedPlan.set(rung.id, { tokens: 0, crossed: false });
+      if (plannedShare > 0 && plannedShare / state.base * 10_000 >= RULES.dustRungBps) {
+        owed = Math.max(0, owed - plannedShare * trigger);
+        owedAvailable -= plannedShare;
+      }
+      continue;
+    }
     if (!(owed > 0)) { owedPlan.set(rung.id, { tokens: 0, crossed: false }); continue; }
     if (crossed(rung)) { owedPlan.set(rung.id, { tokens: 0, crossed: true }); continue; }
     let tokens = Math.min(owed / trigger, owedAvailable);
@@ -424,7 +473,7 @@ function scheduleResize(state: EngineState, from: number): void {
  * fill until then); the ladder is re-sized 5 s, 60 s and 5 min later.
  */
 function unbackAfterSale(state: EngineState, at: number, spot: number): void {
-  const profile = profileOf(state.mode);
+  const profile = effectiveProfile(state);
   const allowed = Math.max(0, state.live - floorTokens(state, profile));
   const tick = nextRestingTick(at);
   let resting = standing(state).reduce((sum, rung) => sum + rung.tokens, 0);
@@ -509,7 +558,8 @@ export function onPrint(state: EngineState, at: number, price: number, fills: Fi
     state.netFlow = (state.netFlow ?? 0) + delta;
   }
   const sales: Sale[] = [];
-  if (state.hit2xAt === null && at <= state.openedAt + owner.timeStopMs && price >= owner.timeStopMultiple * state.callPrice) state.hit2xAt = at;
+  const effectiveTimeStopMs = owner.timeStopMs + (state.timeStopExtended ? 90 * 60_000 : 0);
+  if (state.hit2xAt === null && at <= state.openedAt + effectiveTimeStopMs && price >= owner.timeStopMultiple * state.callPrice) state.hit2xAt = at;
   // Rungs resting at that time and at or under the print fill, lowest first, at market.
   const crossed = state.resting
     .filter(rung => price >= rung.trigger && at >= rung.placedAt && (rung.leaveAt === null || at < rung.leaveAt))
@@ -833,19 +883,33 @@ export function onAssess(state: EngineState, at: number, spot: number, dex: DexS
       push(sell(state, at, 'post-2.5x profit floor', state.live, spot, fills));
     }
   }
-  // 30-minute dead-tape invalidation: cut confirmed bleeders early
-  if (!state.closed && !state.deadTapeDone && state.mode === 'normal' && at >= state.openedAt + 30 * 60_000) {
+  // Dead-tape invalidation: cut confirmed bleeders early (30m / 1.15x legacy; opt-in 15m / 1.08x)
+  const doaMin = owner.doaMinutes ?? 30;
+  const doaMaxPeak = owner.doaMaxPeakMult ?? 1.15;
+  if (!state.closed && !state.deadTapeDone && state.mode === 'normal' && at >= state.openedAt + doaMin * 60_000) {
     state.deadTapeDone = true;
     const peakMult = state.callPrice > 0 ? state.peak / state.callPrice : 0;
-    if (peakMult < 1.15 && (state.netFlow ?? 0) < 0 && spot <= state.callPrice * 0.92) {
-      push(sell(state, at, '30m dead-tape invalidation', state.live, spot, fills));
+    if (peakMult < doaMaxPeak && (state.netFlow ?? 0) < 0 && spot <= state.callPrice * 0.92) {
+      push(sell(state, at, `${doaMin}m dead-tape invalidation`, state.live, spot, fills));
     }
   }
   // The owner's 2x rule is judged once, while the play is normal: a conviction play is exempt, and one switched back
-  // to normal later is judged then.
-  if (!state.closed && !state.timeStopDone && state.mode === 'normal' && at >= state.openedAt + owner.timeStopMs) {
-    state.timeStopDone = true;
-    if (state.hit2xAt === null) push(sell(state, at, `${duration(owner.timeStopMs)} without ${owner.timeStopMultiple}x`, state.live, spot, fills));
+  // to normal later is judged then. Optional one-shot +90m green-flow grace extension for grinding winners.
+  const extendPct = owner.timeStopExtendMinGainPct ?? 0;
+  const effectiveTimeStopMs = owner.timeStopMs + (state.timeStopExtended ? 90 * 60_000 : 0);
+  if (!state.closed && !state.timeStopDone && state.mode === 'normal' && at >= state.openedAt + effectiveTimeStopMs) {
+    if (
+      state.hit2xAt === null &&
+      !state.timeStopExtended &&
+      extendPct > 0 &&
+      spot >= state.callPrice * (1 + extendPct / 100) &&
+      (state.netFlow ?? 0) > 0
+    ) {
+      state.timeStopExtended = true;
+    } else {
+      state.timeStopDone = true;
+      if (state.hit2xAt === null) push(sell(state, at, `${duration(effectiveTimeStopMs)} without ${owner.timeStopMultiple}x`, state.live, spot, fills));
+    }
   }
   if (!state.closed && at >= state.openedAt + owner.horizonMs) push(sell(state, at, 'horizon close', state.live, spot, fills));
   if (sales.length && !state.closed) unbackAfterSale(state, at, spot);

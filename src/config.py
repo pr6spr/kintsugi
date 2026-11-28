@@ -32,18 +32,24 @@ class ScannerConfig(BaseModel):
     jupiter_api_key: SecretStr = Field(default=SecretStr(""))
     birdeye_api_key: SecretStr = Field(default=SecretStr(""))
     alchemy_rpc_url: SecretStr = Field(default=SecretStr(""))
+    pumpportal_api_key: SecretStr = Field(default=SecretStr(""))
     telegram_bot_token: SecretStr = Field(default=SecretStr(""))
     telegram_chat_id: str = ""
+    telegram_bridge_chat_id: str = ""
+    alpha_telegram_bridge_chat_id: str = ""
     telegram_summary_chat_id: str = ""
     hopper_bot_username: str = "iradei_bot"
     raijin_prewarm_url: str = "http://127.0.0.1:43119/v1/prewarm"
     raijin_prewarm_token: SecretStr = Field(default=SecretStr(""))
+    raijin_prewarm_enriched: bool = True
 
     # Storage
     db_path: Path = Path("data/kintsugi.sqlite")
 
     # Core age, venue & market cap bounds
     avoid_meteora: bool = True
+    meteora_quote_gate_enabled: bool = False
+    meteora_max_roundtrip_loss_pct: float = 12.0
     min_token_age_minutes: float = 90.0
     min_market_cap_usd: float = 1800.0
     ingest_max_market_cap_usd: float = 25000.0
@@ -82,6 +88,9 @@ class ScannerConfig(BaseModel):
     watch_poll_interval_sec: float = 3.0
     watch_warm_poll_interval_sec: float = 12.0
     watch_evict_mcap_usd: float = 35000.0
+    watch_reanchor_min_age_sec: float = 3600.0
+    watch_reanchor_min_pre55m_pct: float = -8.0
+    watch_reanchor_max_pre55m_pct: float = 18.0
     min_organic_buyers: int = 3
     min_organic_buyers_with_catalyst: int = 2
     min_buy_volume_5m_usd: float = 300.0
@@ -103,19 +112,21 @@ class ScannerConfig(BaseModel):
     # Sniper Quality-Over-Quantity Mode (Stage 2 live dispatch filter; suppressed Stage 1
     # wakeups are still logged to SQLite with dispatched=0 for counterfactual ROI analysis)
     sniper_mode: bool = True
-    sniper_max_mcap_organic_usd: float = 20000.0
-    sniper_max_mcap_catalyst_usd: float = 20000.0
+    sniper_max_mcap_organic_usd: float = 14500.0
+    sniper_max_mcap_catalyst_usd: float = 14500.0
     sniper_min_buy_vol_organic_usd: float = 900.0
     sniper_min_buy_vol_catalyst_usd: float = 900.0
     sniper_min_net_inflow_organic_usd: float = 550.0
     sniper_min_net_inflow_catalyst_usd: float = 550.0
     sniper_min_buyers_organic: int = 5
     sniper_min_buyers_catalyst: int = 5
-    sniper_min_holders_organic: int = 0
-    sniper_min_holders_catalyst: int = 0
+    sniper_min_holders_organic: int = 45
+    sniper_min_holders_catalyst: int = 45
     sniper_max_top_holders_pct: float = 34.0
     sniper_max_catalyst_og_rank: int = 3
-    sniper_max_enrolled_ogs_per_keyword: int = 3
+    sniper_max_enrolled_ogs_per_keyword: int = 5
+    sniper_dominant_catalyst_max_og_rank: int = 5
+    sniper_dominant_catalyst_min_vol_share: float = 0.85
     sniper_min_canonical_og_holders: int = 12
     sniper_min_og_volume_dominance: float = 0.65
     sniper_max_solo_dev_mints: int = 0
@@ -146,6 +157,10 @@ class ScannerConfig(BaseModel):
     sniper_stampede_ultra_min_buy_skew: float = 0.62
     sniper_stampede_min_hold_expansion: float = 1.05
     sniper_max_txs_per_trader_5m: float = 5.5
+    sniper_bump_bot_exempt_min_buyers: int = 11
+    sniper_bump_bot_exempt_min_skew: float = 0.80
+    sniper_ancient_community_min_age_min: float = 10080.0
+    sniper_ancient_community_min_holders: int = 500
     sniper_min_price_change_5m_pct: float = 14.0
     sniper_max_price_change_5m_pct: float = 105.0
     sniper_min_mcap_expansion: float = 1.12
@@ -154,23 +169,31 @@ class ScannerConfig(BaseModel):
     sniper_confirm_hold_min_peak_ratio: float = 0.92
     sniper_max_off_15m_high_pct: float = 25.0
     sniper_max_flipper_buyer_ratio: float = 0.30
-    sniper_armed_max_mcap_usd: float = 30000.0
+    sniper_armed_max_mcap_usd: float = 14500.0
+    demote_jup_toptrending_5m: bool = True
+    adaptive_hold_enabled: bool = True
+    sniper_min_median_buyer_sol: float = 0.35
+    sniper_burner_sol_threshold: float = 0.20
+    sniper_max_burner_buyer_fraction: float = 0.65
     sniper_min_alert_score: float = 64.0
     sniper_min_catalyst_alert_score: float = 72.0
     sniper_max_alert_score: float = 80.9
     sniper_max_catalyst_alert_score: float = 80.9
+    sniper_2d_scoring_enabled: bool = True
+    sniper_max_extension_risk: float = 65.0
     sniper_max_score_cooldown_sec: float = 1800.0
     sniper_tape_buyer_poll_cooldown_sec: float = 20.0
     sniper_tape_buyer_min_buy_vol_usd: float = 600.0
 
-    # Coiled Breakout Mode ([COILED BREAKOUT] — Accumulation Base -> 5m Expansion, <=$32k Sniper Cap)
+    # Coiled Breakout Mode ([COILED BREAKOUT] — Accumulation Base -> 5m Expansion, <=$30k Sniper Cap)
     coiled_mode: bool = True
     coiled_ingest_max_mcap_usd: float = 250000.0
-    coiled_max_mcap_graduated_usd: float = 32000.0
-    coiled_armed_max_mcap_graduated_usd: float = 45000.0
+    coiled_max_mcap_graduated_usd: float = 30000.0
+    coiled_armed_max_mcap_graduated_usd: float = 30000.0
     coiled_watch_evict_mcap_usd: float = 310000.0
-    coiled_max_mcap_curve_usd: float = 32000.0
-    coiled_armed_max_mcap_curve_usd: float = 45000.0
+    coiled_max_mcap_curve_usd: float = 30000.0
+    coiled_armed_max_mcap_curve_usd: float = 30000.0
+    coiled_min_holders: int = 45
     coiled_min_graduated_liquidity_usd: float = 4500.0
     coiled_min_graduated_liq_mcap_ratio: float = 0.08
     coiled_max_graduated_liq_floor_usd: float = 18000.0
@@ -199,9 +222,9 @@ class ScannerConfig(BaseModel):
     coiled_curve_max_price_change_5m_pct: float = 50.0
     coiled_curve_max_price_change_1h_pct: float = 85.0
     coiled_min_vol_accel_ratio: float = 1.6
-    coiled_min_buy_vol_5m_usd: float = 750.0
+    coiled_min_buy_vol_5m_usd: float = 1400.0
     coiled_buy_5m_mcap_ratio: float = 0.018
-    coiled_mid_min_buy_vol_5m_usd: float = 1100.0
+    coiled_mid_min_buy_vol_5m_usd: float = 1400.0
     coiled_mid_buy_5m_mcap_ratio: float = 0.025
     coiled_min_net_inflow_5m_usd: float = 450.0
     coiled_net_5m_mcap_ratio: float = 0.010
@@ -210,6 +233,8 @@ class ScannerConfig(BaseModel):
     coiled_high_buyers_5m: int = 12
     coiled_min_buy_skew_5m: float = 0.70
     coiled_max_buy_skew_5m: float = 0.90
+    coiled_max_watch_mcap_expansion: float = 1.85
+    coiled_max_top_holders_delta_pct: float = 3.0
     coiled_min_retention_ratio: float = 0.65
     coiled_max_single_wallet_share: float = 0.60
     coiled_min_tape_span_seconds: float = 720.0
@@ -252,15 +277,83 @@ class ScannerConfig(BaseModel):
     stealth_min_alert_score: float = 65.0
     stealth_max_alert_score: float = 84.9
 
-    # Rate limits & Birdeye Lite CU governor (2.40M / 30d < 2.50M cap)
+    # Pump.fun Green-Checkmark (`verified: true`) Zero-Bid State-Transition Engine (disabled by default)
+    pump_verified_mode: bool = False
+    pump_verified_stage2_enabled: bool = False
+    pump_verified_poll_interval_sec: float = 10.0
+    pump_verified_mcap_pages_per_tick: int = 3
+    pump_verified_watch_scan_batch: int = 6
+    pump_verified_info_ping_enabled: bool = False
+    pump_verified_info_max_age_sec: float = 900.0
+    pump_verified_info_max_mcap_usd: float = 250000.0
+    pump_verified_max_mcap_usd: float = 45000.0
+    pump_verified_armed_max_mcap_usd: float = 60000.0
+    pump_verified_min_buy_vol_5m_usd: float = 600.0
+    pump_verified_high_mcap_min_buy_vol_5m_usd: float = 850.0
+    pump_verified_min_net_inflow_5m_usd: float = 450.0
+    pump_verified_high_mcap_min_net_inflow_5m_usd: float = 650.0
+    pump_verified_min_buyers_5m: int = 5
+    pump_verified_min_buy_skew_5m: float = 0.72
+    pump_verified_min_price_change_5m_pct: float = 8.0
+    pump_verified_max_price_change_5m_pct: float = 140.0
+    pump_verified_confirm_hold_seconds: float = 25.0
+    pump_verified_confirm_hold_min_ratio: float = 0.96
+    pump_verified_min_alert_score: float = 64.0
+    pump_verified_max_alert_score: float = 84.9
+
+    # Tracked Smart / Manipulator Wallet Cluster Attribution
+    tracked_wallets_enabled: bool = True
+    tracked_wallets_extra: str = ""
+
+    # Live Alpha-Wallet Trade Stream (Alchemy WSS logsSubscribe -> 0 Birdeye CUs)
+    alpha_stream_enabled: bool = True
+    alpha_wallets_extra: str = ""
+    alpha_stream_max_wallets: int = 25
+    alpha_stream_refresh_interval_sec: float = 600.0
+    alpha_stream_min_buy_sol: float = 0.15
+    alpha_convergence_min_wallets: int = 2
+    alpha_convergence_window_sec: float = 600.0
+    alpha_convergence_max_mcap_usd: float = 30000.0
+    alpha_convergence_min_holders: int = 25
+    alpha_convergence_max_top_holders_pct: float = 40.0
+
+    # Post-Call Ignition-Wallet Dump Warning (Batched Alchemy getMultipleAccounts -> 0 Birdeye CUs)
+    ignition_exit_watch_enabled: bool = True
+    ignition_exit_watch_duration_sec: float = 2700.0   # 45m post-call monitor
+    ignition_exit_poll_interval_sec: float = 12.0
+    ignition_exit_max_active_alerts: int = 15
+    ignition_exit_min_wallets_dumped: int = 2
+    ignition_exit_wallet_dump_frac: float = 0.50       # >= 50% balance reduction per wallet
+    ignition_exit_combined_dump_frac: float = 0.60     # OR >= 60% combined drop across >= 1 dumped wallet
+    ignition_exit_min_elapsed_sec: float = 30.0
+
+    # Robinhood Chain (EVM chainId = 4663) Revival & Coiled Engine (paused by default)
+    robinhood_mode: bool = False
+    robinhood_launchpad_only: bool = True
+    robinhood_rpc_url: str = "https://rpc.mainnet.chain.robinhood.com"
+    robinhood_rpc_concurrency: int = 3
+    robinhood_rpc_max_rps: float = 5.0
+    robinhood_min_token_age_minutes: float = 90.0
+    robinhood_min_mcap_usd: float = 4000.0
+    robinhood_max_mcap_usd: float = 30000.0
+    robinhood_armed_max_mcap_usd: float = 42000.0
+    robinhood_evict_mcap_usd: float = 45000.0
+    robinhood_min_liquidity_usd: float = 1500.0
+    robinhood_max_tax_bps: int = 500
+    robinhood_poll_interval_sec: float = 3.0
+    robinhood_warm_poll_interval_sec: float = 12.0
+    robinhood_sweep_interval_sec: float = 20.0
+
+    # Rate limits & Birdeye Lite CU governor (82.5k/day = 2.475M / 30d < 2.50M cap)
     jupiter_max_rps: float = 7.0
     jupiter_concurrency: int = 4
     birdeye_max_rps: float = 8.0
     birdeye_concurrency: int = 3
-    birdeye_daily_cu_budget: int = 80000
-    birdeye_screener_daily_cu: int = 42000
-    birdeye_turbo_daily_cu: int = 4000
-    birdeye_txs_daily_cu: int = 34000
+    birdeye_daily_cu_budget: int = 82500
+    birdeye_screener_daily_cu: int = 37500
+    birdeye_turbo_daily_cu: int = 7000
+    birdeye_turbo_hourly_cap: int = 400
+    birdeye_txs_daily_cu: int = 38000
     birdeye_cruise_interval_sec: float = 95.0
     birdeye_turbo_interval_sec: float = 45.0
     birdeye_turbo_duration_sec: float = 50.0
@@ -269,6 +362,9 @@ class ScannerConfig(BaseModel):
     # Auxiliary zero-CU discovery cadences & health probe
     jupiter_recent_interval_sec: float = 15.0
     aux_discovery_interval_sec: float = 20.0
+    dex_catalyst_interval_sec: float = 45.0
+    regime_refresh_interval_sec: float = 60.0
+    outcome_backfill_interval_sec: float = 300.0
     health_port: int = 8795
 
     @classmethod
@@ -288,7 +384,14 @@ class ScannerConfig(BaseModel):
 
         revival_summary = os.environ.get("REVIVAL_TELEGRAM_SUMMARY_CHAT_ID", "").strip()
         default_summary = os.environ.get("TELEGRAM_SUMMARY_CHAT_ID", "").strip()
-        summary_chat_id = revival_summary or default_summary
+        raw_summary_channel = revival_summary or default_summary
+        summary_enabled = _env_bool("TELEGRAM_SUMMARY_ENABLED", True)
+        summary_chat_id = raw_summary_channel if summary_enabled else ""
+
+        explicit_bridge = os.environ.get("TELEGRAM_BRIDGE_CHAT_ID", "").strip()
+        bridge_via_channel = _env_bool("TELEGRAM_MAIN_VIA_CHANNEL_BRIDGE", False)
+        bridge_chat_id = explicit_bridge or (raw_summary_channel if bridge_via_channel else "")
+        alpha_bridge_chat_id = os.environ.get("ALPHA_TELEGRAM_BRIDGE_CHAT_ID", "").strip()
 
         raw_hopper = os.environ.get("HOPPER_BOT_USERNAME")
         hopper_bot = (
@@ -315,12 +418,17 @@ class ScannerConfig(BaseModel):
             jupiter_api_key=SecretStr(os.environ.get("JUPITER_API_KEY", "").strip()),
             birdeye_api_key=SecretStr(os.environ.get("BIRDEYE_API_KEY", "").strip()),
             alchemy_rpc_url=SecretStr(os.environ.get("ALCHEMY_RPC_URL", "").strip()),
+            pumpportal_api_key=SecretStr(os.environ.get("PUMPPORTAL_API_KEY", "").strip()),
             telegram_bot_token=SecretStr(os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()),
             telegram_chat_id=chat_id,
+            telegram_bridge_chat_id=bridge_chat_id,
+            alpha_telegram_bridge_chat_id=alpha_bridge_chat_id,
             telegram_summary_chat_id=summary_chat_id,
             hopper_bot_username=hopper_bot,
             db_path=resolved_db,
             avoid_meteora=_env_bool("AVOID_METEORA", True),
+            meteora_quote_gate_enabled=_env_bool("METEORA_QUOTE_GATE_ENABLED", False),
+            meteora_max_roundtrip_loss_pct=_env_float("METEORA_MAX_ROUNDTRIP_LOSS_PCT", 12.0),
             min_token_age_minutes=_env_float("MIN_TOKEN_AGE_MINUTES", 90.0),
             min_market_cap_usd=_env_float("MIN_MARKET_CAP_USD", 1800.0),
             ingest_max_market_cap_usd=_env_float("INGEST_MAX_MARKET_CAP_USD", 25000.0),
@@ -343,6 +451,9 @@ class ScannerConfig(BaseModel):
             watch_poll_interval_sec=_env_float("WATCH_POLL_INTERVAL_SEC", 3.0),
             watch_warm_poll_interval_sec=_env_float("WATCH_WARM_POLL_INTERVAL_SEC", 12.0),
             watch_evict_mcap_usd=_env_float("WATCH_EVICT_MCAP_USD", 35000.0),
+            watch_reanchor_min_age_sec=_env_float("WATCH_REANCHOR_MIN_AGE_SEC", 3600.0),
+            watch_reanchor_min_pre55m_pct=_env_float("WATCH_REANCHOR_MIN_PRE55M_PCT", -8.0),
+            watch_reanchor_max_pre55m_pct=_env_float("WATCH_REANCHOR_MAX_PRE55M_PCT", 18.0),
             min_organic_buyers=_env_int("MIN_ORGANIC_BUYERS", 3),
             min_organic_buyers_with_catalyst=_env_int("MIN_ORGANIC_BUYERS_WITH_CATALYST", 2),
             min_buy_volume_5m_usd=_env_float("MIN_BUY_VOLUME_5M_USD", 300.0),
@@ -358,19 +469,21 @@ class ScannerConfig(BaseModel):
             catalyst_max_alerts_per_window=_env_int("CATALYST_MAX_ALERTS_PER_WINDOW", 1),
             revival_mode=_env_bool("REVIVAL_MODE", True),
             sniper_mode=_env_bool("SNIPER_MODE", True),
-            sniper_max_mcap_organic_usd=_env_float("SNIPER_MAX_MCAP_ORGANIC_USD", 20000.0),
-            sniper_max_mcap_catalyst_usd=_env_float("SNIPER_MAX_MCAP_CATALYST_USD", 20000.0),
+            sniper_max_mcap_organic_usd=_env_float("SNIPER_MAX_MCAP_ORGANIC_USD", 14500.0),
+            sniper_max_mcap_catalyst_usd=_env_float("SNIPER_MAX_MCAP_CATALYST_USD", 14500.0),
             sniper_min_buy_vol_organic_usd=_env_float("SNIPER_MIN_BUY_VOL_ORGANIC_USD", 900.0),
             sniper_min_buy_vol_catalyst_usd=_env_float("SNIPER_MIN_BUY_VOL_CATALYST_USD", 900.0),
             sniper_min_net_inflow_organic_usd=_env_float("SNIPER_MIN_NET_INFLOW_ORGANIC_USD", 550.0),
             sniper_min_net_inflow_catalyst_usd=_env_float("SNIPER_MIN_NET_INFLOW_CATALYST_USD", 550.0),
             sniper_min_buyers_organic=_env_int("SNIPER_MIN_BUYERS_ORGANIC", 5),
             sniper_min_buyers_catalyst=_env_int("SNIPER_MIN_BUYERS_CATALYST", 5),
-            sniper_min_holders_organic=_env_int("SNIPER_MIN_HOLDERS_ORGANIC", 0),
-            sniper_min_holders_catalyst=_env_int("SNIPER_MIN_HOLDERS_CATALYST", 0),
+            sniper_min_holders_organic=_env_int("SNIPER_MIN_HOLDERS_ORGANIC", 45),
+            sniper_min_holders_catalyst=_env_int("SNIPER_MIN_HOLDERS_CATALYST", 45),
             sniper_max_top_holders_pct=_env_float("SNIPER_MAX_TOP_HOLDERS_PCT", 34.0),
             sniper_max_catalyst_og_rank=_env_int("SNIPER_MAX_CATALYST_OG_RANK", 3),
-            sniper_max_enrolled_ogs_per_keyword=_env_int("SNIPER_MAX_ENROLLED_OGS_PER_KEYWORD", 3),
+            sniper_max_enrolled_ogs_per_keyword=_env_int("SNIPER_MAX_ENROLLED_OGS_PER_KEYWORD", 5),
+            sniper_dominant_catalyst_max_og_rank=_env_int("SNIPER_DOMINANT_CATALYST_MAX_OG_RANK", 5),
+            sniper_dominant_catalyst_min_vol_share=_env_float("SNIPER_DOMINANT_CATALYST_MIN_VOL_SHARE", 0.85),
             sniper_min_canonical_og_holders=_env_int("SNIPER_MIN_CANONICAL_OG_HOLDERS", 12),
             sniper_min_og_volume_dominance=_env_float("SNIPER_MIN_OG_VOLUME_DOMINANCE", 0.65),
             sniper_max_solo_dev_mints=_env_int("SNIPER_MAX_SOLO_DEV_MINTS", 0),
@@ -401,6 +514,10 @@ class ScannerConfig(BaseModel):
             sniper_stampede_ultra_min_buy_skew=_env_float("SNIPER_STAMPEDE_ULTRA_MIN_BUY_SKEW", 0.62),
             sniper_stampede_min_hold_expansion=_env_float("SNIPER_STAMPEDE_MIN_HOLD_EXPANSION", 1.05),
             sniper_max_txs_per_trader_5m=_env_float("SNIPER_MAX_TXS_PER_TRADER_5M", 5.5),
+            sniper_bump_bot_exempt_min_buyers=_env_int("SNIPER_BUMP_BOT_EXEMPT_MIN_BUYERS", 11),
+            sniper_bump_bot_exempt_min_skew=_env_float("SNIPER_BUMP_BOT_EXEMPT_MIN_SKEW", 0.80),
+            sniper_ancient_community_min_age_min=_env_float("SNIPER_ANCIENT_COMMUNITY_MIN_AGE_MIN", 10080.0),
+            sniper_ancient_community_min_holders=_env_int("SNIPER_ANCIENT_COMMUNITY_MIN_HOLDERS", 500),
             sniper_min_price_change_5m_pct=_env_float("SNIPER_MIN_PRICE_CHANGE_5M_PCT", 14.0),
             sniper_max_price_change_5m_pct=_env_float("SNIPER_MAX_PRICE_CHANGE_5M_PCT", 105.0),
             sniper_min_mcap_expansion=_env_float("SNIPER_MIN_MCAP_EXPANSION", 1.12),
@@ -409,11 +526,20 @@ class ScannerConfig(BaseModel):
             sniper_confirm_hold_min_peak_ratio=_env_float("SNIPER_CONFIRM_HOLD_MIN_PEAK_RATIO", 0.92),
             sniper_max_off_15m_high_pct=_env_float("SNIPER_MAX_OFF_15M_HIGH_PCT", 25.0),
             sniper_max_flipper_buyer_ratio=_env_float("SNIPER_MAX_FLIPPER_BUYER_RATIO", 0.30),
-            sniper_armed_max_mcap_usd=_env_float("SNIPER_ARMED_MAX_MCAP_USD", 30000.0),
+            sniper_armed_max_mcap_usd=_env_float("SNIPER_ARMED_MAX_MCAP_USD", 14500.0),
+            demote_jup_toptrending_5m=_env_bool("DEMOTE_JUP_TOPTRENDING_5M", True),
+            adaptive_hold_enabled=_env_bool("ADAPTIVE_HOLD_ENABLED", True),
+            sniper_min_median_buyer_sol=_env_float("SNIPER_MIN_MEDIAN_BUYER_SOL", 0.35),
+            sniper_burner_sol_threshold=_env_float("SNIPER_BURNER_SOL_THRESHOLD", 0.20),
+            sniper_max_burner_buyer_fraction=_env_float(
+                "SNIPER_MAX_BURNER_BUYER_FRACTION", 0.65
+            ),
             sniper_min_alert_score=_env_float("SNIPER_MIN_ALERT_SCORE", 64.0),
             sniper_min_catalyst_alert_score=_env_float("SNIPER_MIN_CATALYST_ALERT_SCORE", 72.0),
             sniper_max_alert_score=_env_float("SNIPER_MAX_ALERT_SCORE", 80.9),
             sniper_max_catalyst_alert_score=_env_float("SNIPER_MAX_CATALYST_ALERT_SCORE", 80.9),
+            sniper_2d_scoring_enabled=_env_bool("SNIPER_2D_SCORING_ENABLED", True),
+            sniper_max_extension_risk=_env_float("SNIPER_MAX_EXTENSION_RISK", 65.0),
             sniper_max_score_cooldown_sec=_env_float("SNIPER_MAX_SCORE_COOLDOWN_SEC", 1800.0),
             sniper_tape_buyer_poll_cooldown_sec=_env_float(
                 "SNIPER_TAPE_BUYER_POLL_COOLDOWN_SEC", 20.0
@@ -423,15 +549,16 @@ class ScannerConfig(BaseModel):
             ),
             coiled_mode=_env_bool("COILED_MODE", True),
             coiled_ingest_max_mcap_usd=_env_float("COILED_INGEST_MAX_MCAP_USD", 250000.0),
-            coiled_max_mcap_graduated_usd=_env_float("COILED_MAX_MCAP_GRADUATED_USD", 32000.0),
+            coiled_max_mcap_graduated_usd=_env_float("COILED_MAX_MCAP_GRADUATED_USD", 30000.0),
             coiled_armed_max_mcap_graduated_usd=_env_float(
-                "COILED_ARMED_MAX_MCAP_GRADUATED_USD", 45000.0
+                "COILED_ARMED_MAX_MCAP_GRADUATED_USD", 30000.0
             ),
             coiled_watch_evict_mcap_usd=_env_float("COILED_WATCH_EVICT_MCAP_USD", 310000.0),
-            coiled_max_mcap_curve_usd=_env_float("COILED_MAX_MCAP_CURVE_USD", 32000.0),
+            coiled_max_mcap_curve_usd=_env_float("COILED_MAX_MCAP_CURVE_USD", 30000.0),
             coiled_armed_max_mcap_curve_usd=_env_float(
-                "COILED_ARMED_MAX_MCAP_CURVE_USD", 45000.0
+                "COILED_ARMED_MAX_MCAP_CURVE_USD", 30000.0
             ),
+            coiled_min_holders=_env_int("COILED_MIN_HOLDERS", 45),
             coiled_min_graduated_liquidity_usd=_env_float(
                 "COILED_MIN_GRADUATED_LIQUIDITY_USD", 4500.0
             ),
@@ -496,10 +623,10 @@ class ScannerConfig(BaseModel):
                 "COILED_CURVE_MAX_PRICE_CHANGE_1H_PCT", 85.0
             ),
             coiled_min_vol_accel_ratio=_env_float("COILED_MIN_VOL_ACCEL_RATIO", 1.6),
-            coiled_min_buy_vol_5m_usd=_env_float("COILED_MIN_BUY_VOL_5M_USD", 750.0),
+            coiled_min_buy_vol_5m_usd=_env_float("COILED_MIN_BUY_VOL_5M_USD", 1400.0),
             coiled_buy_5m_mcap_ratio=_env_float("COILED_BUY_5M_MCAP_RATIO", 0.018),
             coiled_mid_min_buy_vol_5m_usd=_env_float(
-                "COILED_MID_MIN_BUY_VOL_5M_USD", 1100.0
+                "COILED_MID_MIN_BUY_VOL_5M_USD", 1400.0
             ),
             coiled_mid_buy_5m_mcap_ratio=_env_float(
                 "COILED_MID_BUY_5M_MCAP_RATIO", 0.025
@@ -511,6 +638,12 @@ class ScannerConfig(BaseModel):
             coiled_high_buyers_5m=_env_int("COILED_HIGH_BUYERS_5M", 12),
             coiled_min_buy_skew_5m=_env_float("COILED_MIN_BUY_SKEW_5M", 0.70),
             coiled_max_buy_skew_5m=_env_float("COILED_MAX_BUY_SKEW_5M", 0.90),
+            coiled_max_watch_mcap_expansion=_env_float(
+                "COILED_MAX_WATCH_MCAP_EXPANSION", 1.85
+            ),
+            coiled_max_top_holders_delta_pct=_env_float(
+                "COILED_MAX_TOP_HOLDERS_DELTA_PCT", 3.0
+            ),
             coiled_min_retention_ratio=_env_float("COILED_MIN_RETENTION_RATIO", 0.65),
             coiled_max_single_wallet_share=_env_float("COILED_MAX_SINGLE_WALLET_SHARE", 0.60),
             coiled_min_tape_span_seconds=_env_float("COILED_MIN_TAPE_SPAN_SECONDS", 720.0),
@@ -588,10 +721,141 @@ class ScannerConfig(BaseModel):
             ),
             stealth_min_alert_score=_env_float("STEALTH_MIN_ALERT_SCORE", 65.0),
             stealth_max_alert_score=_env_float("STEALTH_MAX_ALERT_SCORE", 84.9),
-            birdeye_daily_cu_budget=_env_int("BIRDEYE_DAILY_CU_BUDGET", 80000),
-            birdeye_screener_daily_cu=_env_int("BIRDEYE_SCREENER_DAILY_CU", 42000),
-            birdeye_turbo_daily_cu=_env_int("BIRDEYE_TURBO_DAILY_CU", 4000),
-            birdeye_txs_daily_cu=_env_int("BIRDEYE_TXS_DAILY_CU", 34000),
+            pump_verified_mode=_env_bool("PUMP_VERIFIED_MODE", False),
+            pump_verified_stage2_enabled=_env_bool(
+                "PUMP_VERIFIED_STAGE2_ENABLED", False
+            ),
+            pump_verified_poll_interval_sec=_env_float(
+                "PUMP_VERIFIED_POLL_INTERVAL_SEC", 10.0
+            ),
+            pump_verified_mcap_pages_per_tick=_env_int(
+                "PUMP_VERIFIED_MCAP_PAGES_PER_TICK", 3
+            ),
+            pump_verified_watch_scan_batch=_env_int(
+                "PUMP_VERIFIED_WATCH_SCAN_BATCH", 6
+            ),
+            pump_verified_info_ping_enabled=_env_bool(
+                "PUMP_VERIFIED_INFO_PING_ENABLED", False
+            ),
+            pump_verified_info_max_age_sec=_env_float(
+                "PUMP_VERIFIED_INFO_MAX_AGE_SEC", 900.0
+            ),
+            pump_verified_info_max_mcap_usd=_env_float(
+                "PUMP_VERIFIED_INFO_MAX_MCAP_USD", 250000.0
+            ),
+            pump_verified_max_mcap_usd=_env_float("PUMP_VERIFIED_MAX_MCAP_USD", 45000.0),
+            pump_verified_armed_max_mcap_usd=_env_float(
+                "PUMP_VERIFIED_ARMED_MAX_MCAP_USD", 60000.0
+            ),
+            pump_verified_min_buy_vol_5m_usd=_env_float(
+                "PUMP_VERIFIED_MIN_BUY_VOL_5M_USD", 600.0
+            ),
+            pump_verified_high_mcap_min_buy_vol_5m_usd=_env_float(
+                "PUMP_VERIFIED_HIGH_MCAP_MIN_BUY_VOL_5M_USD", 850.0
+            ),
+            pump_verified_min_net_inflow_5m_usd=_env_float(
+                "PUMP_VERIFIED_MIN_NET_INFLOW_5M_USD", 450.0
+            ),
+            pump_verified_high_mcap_min_net_inflow_5m_usd=_env_float(
+                "PUMP_VERIFIED_HIGH_MCAP_MIN_NET_INFLOW_5M_USD", 650.0
+            ),
+            pump_verified_min_buyers_5m=_env_int("PUMP_VERIFIED_MIN_BUYERS_5M", 5),
+            pump_verified_min_buy_skew_5m=_env_float(
+                "PUMP_VERIFIED_MIN_BUY_SKEW_5M", 0.72
+            ),
+            pump_verified_min_price_change_5m_pct=_env_float(
+                "PUMP_VERIFIED_MIN_PRICE_CHANGE_5M_PCT", 8.0
+            ),
+            pump_verified_max_price_change_5m_pct=_env_float(
+                "PUMP_VERIFIED_MAX_PRICE_CHANGE_5M_PCT", 140.0
+            ),
+            pump_verified_confirm_hold_seconds=_env_float(
+                "PUMP_VERIFIED_CONFIRM_HOLD_SECONDS", 25.0
+            ),
+            pump_verified_confirm_hold_min_ratio=_env_float(
+                "PUMP_VERIFIED_CONFIRM_HOLD_MIN_RATIO", 0.96
+            ),
+            pump_verified_min_alert_score=_env_float(
+                "PUMP_VERIFIED_MIN_ALERT_SCORE", 64.0
+            ),
+            pump_verified_max_alert_score=_env_float(
+                "PUMP_VERIFIED_MAX_ALERT_SCORE", 84.9
+            ),
+            tracked_wallets_enabled=_env_bool("TRACKED_WALLETS_ENABLED", True),
+            tracked_wallets_extra=os.environ.get("TRACKED_WALLETS_EXTRA", "").strip(),
+            alpha_stream_enabled=_env_bool("ALPHA_STREAM_ENABLED", True),
+            alpha_wallets_extra=os.environ.get("ALPHA_WALLETS_EXTRA", "").strip(),
+            alpha_stream_max_wallets=_env_int("ALPHA_STREAM_MAX_WALLETS", 25),
+            alpha_stream_refresh_interval_sec=_env_float(
+                "ALPHA_STREAM_REFRESH_INTERVAL_SEC", 600.0
+            ),
+            alpha_stream_min_buy_sol=_env_float("ALPHA_STREAM_MIN_BUY_SOL", 0.15),
+            alpha_convergence_min_wallets=_env_int("ALPHA_CONVERGENCE_MIN_WALLETS", 2),
+            alpha_convergence_window_sec=_env_float(
+                "ALPHA_CONVERGENCE_WINDOW_SEC", 600.0
+            ),
+            alpha_convergence_max_mcap_usd=_env_float(
+                "ALPHA_CONVERGENCE_MAX_MCAP_USD", 30000.0
+            ),
+            alpha_convergence_min_holders=_env_int("ALPHA_CONVERGENCE_MIN_HOLDERS", 25),
+            alpha_convergence_max_top_holders_pct=_env_float(
+                "ALPHA_CONVERGENCE_MAX_TOP_HOLDERS_PCT", 40.0
+            ),
+            ignition_exit_watch_enabled=_env_bool("IGNITION_EXIT_WATCH_ENABLED", True),
+            ignition_exit_watch_duration_sec=_env_float(
+                "IGNITION_EXIT_WATCH_DURATION_SEC", 2700.0
+            ),
+            ignition_exit_poll_interval_sec=_env_float(
+                "IGNITION_EXIT_POLL_INTERVAL_SEC", 12.0
+            ),
+            ignition_exit_max_active_alerts=_env_int(
+                "IGNITION_EXIT_MAX_ACTIVE_ALERTS", 15
+            ),
+            ignition_exit_min_wallets_dumped=_env_int(
+                "IGNITION_EXIT_MIN_WALLETS_DUMPED", 2
+            ),
+            ignition_exit_wallet_dump_frac=_env_float(
+                "IGNITION_EXIT_WALLET_DUMP_FRAC", 0.50
+            ),
+            ignition_exit_combined_dump_frac=_env_float(
+                "IGNITION_EXIT_COMBINED_DUMP_FRAC", 0.60
+            ),
+            ignition_exit_min_elapsed_sec=_env_float(
+                "IGNITION_EXIT_MIN_ELAPSED_SEC", 30.0
+            ),
+            robinhood_mode=_env_bool("ROBINHOOD_MODE", False),
+            robinhood_launchpad_only=_env_bool("ROBINHOOD_LAUNCHPAD_ONLY", True),
+            robinhood_rpc_url=os.environ.get(
+                "ROBINHOOD_RPC_URL", "https://rpc.mainnet.chain.robinhood.com"
+            ).strip()
+            or "https://rpc.mainnet.chain.robinhood.com",
+            robinhood_rpc_concurrency=_env_int("ROBINHOOD_RPC_CONCURRENCY", 3),
+            robinhood_rpc_max_rps=_env_float("ROBINHOOD_RPC_MAX_RPS", 5.0),
+            robinhood_min_token_age_minutes=_env_float(
+                "ROBINHOOD_MIN_TOKEN_AGE_MINUTES", 90.0
+            ),
+            robinhood_min_mcap_usd=_env_float("ROBINHOOD_MIN_MCAP_USD", 4000.0),
+            robinhood_max_mcap_usd=_env_float("ROBINHOOD_MAX_MCAP_USD", 30000.0),
+            robinhood_armed_max_mcap_usd=_env_float(
+                "ROBINHOOD_ARMED_MAX_MCAP_USD", 42000.0
+            ),
+            robinhood_evict_mcap_usd=_env_float("ROBINHOOD_EVICT_MCAP_USD", 45000.0),
+            robinhood_min_liquidity_usd=_env_float(
+                "ROBINHOOD_MIN_LIQUIDITY_USD", 1500.0
+            ),
+            robinhood_max_tax_bps=_env_int("ROBINHOOD_MAX_TAX_BPS", 500),
+            robinhood_poll_interval_sec=_env_float("ROBINHOOD_POLL_INTERVAL_SEC", 3.0),
+            robinhood_warm_poll_interval_sec=_env_float(
+                "ROBINHOOD_WARM_POLL_INTERVAL_SEC", 12.0
+            ),
+            robinhood_sweep_interval_sec=_env_float(
+                "ROBINHOOD_SWEEP_INTERVAL_SEC", 20.0
+            ),
+            birdeye_daily_cu_budget=_env_int("BIRDEYE_DAILY_CU_BUDGET", 82500),
+            birdeye_screener_daily_cu=_env_int("BIRDEYE_SCREENER_DAILY_CU", 37500),
+            birdeye_turbo_daily_cu=_env_int("BIRDEYE_TURBO_DAILY_CU", 7000),
+            birdeye_turbo_hourly_cap=_env_int("BIRDEYE_TURBO_HOURLY_CAP", 400),
+            birdeye_txs_daily_cu=_env_int("BIRDEYE_TXS_DAILY_CU", 38000),
             birdeye_cruise_interval_sec=_env_float("BIRDEYE_CRUISE_INTERVAL_SEC", 95.0),
             birdeye_turbo_interval_sec=_env_float("BIRDEYE_TURBO_INTERVAL_SEC", 45.0),
             birdeye_turbo_duration_sec=_env_float("BIRDEYE_TURBO_DURATION_SEC", 50.0),
@@ -607,6 +871,7 @@ class ScannerConfig(BaseModel):
             raijin_prewarm_token=SecretStr(
                 os.environ.get("RAIJIN_PREWARM_TOKEN", "").strip()
             ),
+            raijin_prewarm_enriched=_env_bool("RAIJIN_PREWARM_ENRICHED", True),
         )
 
     def has_birdeye(self) -> bool:
@@ -622,5 +887,10 @@ class ScannerConfig(BaseModel):
     def has_telegram(self) -> bool:
         return bool(
             self.telegram_bot_token.get_secret_value()
-            and (self.telegram_chat_id or self.telegram_summary_chat_id)
+            and (
+                self.telegram_chat_id
+                or self.telegram_bridge_chat_id
+                or self.alpha_telegram_bridge_chat_id
+                or self.telegram_summary_chat_id
+            )
         )

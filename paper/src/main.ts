@@ -34,13 +34,14 @@ import {
   isMeteoraDex,
   isSweetSpotCall,
   KintsugiReader,
+  sweetSpotSkipReason,
   type CallRow,
   type LiveSample,
   type SweetSpotRule,
 } from './feed.js';
 import { laneOf } from './lane.js';
 import { bagFigures, boughtText, parsePanelButton, positionCard, positionsPanel, type BagFigures } from './screens.js';
-import { openSize, sizeCall, sizedBy } from './sizing.js';
+import { evTierMultiplier, openSize, sizeCall, sizedBy } from './sizing.js';
 import { MAX_CATCH_UP, PaperStore, startRefusal, type PositionRow } from './store.js';
 import { errorText, sleep, TelegramApi, TelegramRefusal, type InlineKeyboard } from './telegram.js';
 import { clean, closeText, HELP, PAPER_MENU_COMMANDS, routePaperCommand, saleText, skipText, statusReport, switchText, ticket, usd } from './text.js';
@@ -67,7 +68,9 @@ const sizing = {
 const sweetSpot: SweetSpotRule = {
   organicOnly: cfg.organicOnly,
   includeCoiled: cfg.includeCoiled,
+  includeVerified: cfg.includeVerified,
   includeStealth: cfg.includeStealth,
+  includeAlpha: cfg.includeAlpha,
   minScore: cfg.minScore,
   maxScore: cfg.maxScore,
 };
@@ -78,7 +81,16 @@ const owner = {
   stopLoss: cfg.stopLossPct / 100,
   profitLock: cfg.profitLock,
   runnerTrail: cfg.runnerTrail,
+  earlyRungMultiple: cfg.earlyRungMultiple,
+  earlyRungShareBps: cfg.earlyRungShareBps,
+  doaMinutes: cfg.doaMinutes,
+  doaMaxPeakMult: cfg.doaMaxPeakMult,
+  timeStopExtendMinGainPct: cfg.timeStopExtendMinGainPct,
 };
+const earlyRung =
+  cfg.earlyRungMultiple > 1 && cfg.earlyRungMultiple < 2.5 && cfg.earlyRungShareBps > 0
+    ? { multiple: cfg.earlyRungMultiple, shareBps: cfg.earlyRungShareBps }
+    : null;
 const ownerText = {
   timeStopMultiple: cfg.timeStopMultiple,
   timeStopMinutes: Math.round(cfg.timeStopMs / 60_000),
@@ -267,7 +279,8 @@ async function sender(): Promise<void> {
 
 function takeCall(call: CallRow, now: number, entrySample?: LiveSample): void {
   if (store.hasAlert(call.alertId)) return;
-  if (!isSweetSpotCall(call, sweetSpot)) {
+  const skipReason = sweetSpotSkipReason(call, sweetSpot);
+  if (skipReason !== null) {
     health.filteredOut += 1;
     log({
       type: 'paper-filter-skip',
@@ -277,13 +290,7 @@ function takeCall(call: CallRow, now: number, entrySample?: LiveSample): void {
       score: call.totalScore,
       label: call.convictionLabel,
       catalystEcho: call.catalystEcho,
-      reason: call.catalystEcho
-        ? 'catalyst'
-        : call.setupType === 'stealth_accum'
-          ? 'stealth_disabled'
-          : call.setupType === 'coiled_breakout'
-            ? 'coiled_disabled'
-            : 'score_outside_sweet_spot',
+      reason: skipReason,
     });
     return;
   }
@@ -317,7 +324,11 @@ function takeCall(call: CallRow, now: number, entrySample?: LiveSample): void {
     }),
   );
   const cash = store.cash();
-  const size = sizeCall({ callPrice, supply: call.supply }, venue, cash, sizing, fills);
+  const callSizing =
+    cfg.evTierSizing && sizing.callUsd > 0
+      ? { ...sizing, callUsd: Math.round(sizing.callUsd * evTierMultiplier(call) * 100) / 100 }
+      : sizing;
+  const size = sizeCall({ callPrice, supply: call.supply }, venue, cash, callSizing, fills);
   if (size.skip !== null) {
     log({
       type: 'paper-skip',
@@ -334,8 +345,8 @@ function takeCall(call: CallRow, now: number, entrySample?: LiveSample): void {
     return;
   }
 
-  const state = openPosition({ at: call.at, callPrice, ...openSize(size), venue }, fills);
-  const lane = laneOf(call.convictionLabel, call.totalScore);
+  const state = openPosition({ at: call.at, callPrice, ...openSize(size), venue, earlyRung }, fills);
+  const lane = laneOf(call.convictionLabel, call.totalScore, call.setupType);
   const row: Omit<PositionRow, 'id'> = {
     alertId: call.alertId,
     mint: call.mint,
@@ -839,7 +850,7 @@ async function start(): Promise<void> {
               `🏺 Kintsugi Paper live with ${usd(cfg.startUsd)} capital (new ledger; cards from any older ledger no longer act).`,
               `Trades ONLY the sweet spot (${filterDesc}): targets ${cfg.supplyPct}% of each call's token supply, cash-gated against available cash. Hopper's Normal/Conviction exits run on 5 s live market samples.`,
             ]),
-        `A normal play is sold whole after ${duration(cfg.timeStopMs)} unless it prints ${cfg.timeStopMultiple}× the call by then (plus 1.10× profit floor once 2.5× fills, and 30m dead-tape cut). Stop loss −${cfg.stopLossPct}% from the call.`,
+        `A normal play is sold whole after ${duration(cfg.timeStopMs)} unless it prints ${cfg.timeStopMultiple}× the call by then (plus 1.10× profit floor once 2.5× fills, and ${cfg.doaMinutes}m dead-tape cut). Stop loss −${cfg.stopLossPct}% from the call.`,
         'Each card has a Play chip that switches the bag between Normal and Conviction; /positions lists every bag and /stats shows equity & lane breakdown.',
         `Fills: ${cfg.poolImpact ? "the pool's constant-product price impact for the bag's size, plus " : ''}${cfg.slippageBps / 100}% slippage and a ${cfg.feeBps / 100}% fee per side.`,
       ].join('\n'),
@@ -880,6 +891,13 @@ async function start(): Promise<void> {
         callUsd: cfg.callUsd,
         cashGate: cfg.cashGate,
         supplyPct: cfg.supplyPct,
+        paperV6: {
+          earlyRung,
+          doaMinutes: cfg.doaMinutes,
+          doaMaxPeakMult: cfg.doaMaxPeakMult,
+          timeStopExtendMinGainPct: cfg.timeStopExtendMinGainPct,
+          evTierSizing: cfg.evTierSizing,
+        },
         uptimeS: Math.round((now - health.startedAt) / 1000),
         cash: store.cash(),
         equity: equity(),

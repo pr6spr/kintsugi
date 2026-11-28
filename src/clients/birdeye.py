@@ -78,6 +78,8 @@ class BirdeyeClient:
         limit: int = 100,
         bucket: str = "screener",
         max_recent_listing_time: int | None = None,
+        offset: int = 0,
+        min_holder: int | None = None,
     ) -> list[str]:
         """
         Server-side bounded microcap query. Returns candidate mint addresses.
@@ -98,11 +100,13 @@ class BirdeyeClient:
             "min_market_cap": int(min_mcap),
             "max_market_cap": int(max_mcap),
             "min_liquidity": int(min_liquidity),
-            "offset": 0,
+            "offset": max(0, int(offset)),
             "limit": min(100, max(1, limit)),
         }
         if max_recent_listing_time is not None:
             params["max_recent_listing_time"] = int(max_recent_listing_time)
+        if min_holder is not None and min_holder > 0:
+            params["min_holder"] = int(min_holder)
 
         async with self._gate.acquire():
             try:

@@ -25,10 +25,10 @@ async def test_sniper_mode_filters_noise_logs_shadow_counterfactuals_and_confirm
     db_file = tmp_path / "sniper.sqlite"
     cfg = ScannerConfig(db_path=db_file, revival_mode=True)  # Default: sniper_mode=True!
     assert cfg.sniper_mode is True
-    assert cfg.sniper_max_mcap_catalyst_usd == 20000.0
-    assert cfg.sniper_max_mcap_organic_usd == 20000.0
-    assert cfg.sniper_min_holders_organic == 0
-    assert cfg.sniper_min_holders_catalyst == 0
+    assert cfg.sniper_max_mcap_catalyst_usd == 14500.0
+    assert cfg.sniper_max_mcap_organic_usd == 14500.0
+    assert cfg.sniper_min_holders_organic == 45
+    assert cfg.sniper_min_holders_catalyst == 45
     assert cfg.sniper_max_solo_dev_mints == 0
     assert cfg.alert_cooldown_seconds == 86400
 
@@ -366,9 +366,9 @@ async def test_canonical_og_dominance_and_wash_bot_deployer_guards(
     enrolled_n = await disc.handle_proactive_keyword_burst(
         "kitsune", burst_count=5, now_ts=t0
     )
-    # Strictly capped to Top 3 Canonical OGs!
-    assert enrolled_n == 3
-    assert watcher.active_count == 3
+    # Enrolls up to Top 5 Canonical OGs (0 Birdeye CUs; #4-#5 gated by >=85% dominance)
+    assert enrolled_n == 5
+    assert watcher.active_count == 5
 
     # 2) Cross-OG Volume Dominance (>=65% required):
     #    CanonicalOg_1 ($1,100 buy vol = 52.4%) vs CanonicalOg_2 ($1,000 buy vol = 47.6%) -> BOTH blocked!
@@ -700,7 +700,7 @@ async def test_v4_fixes_longuro_self_disarm_fading_hold_nicki_inflow_and_organic
     ) as cur:
         log_rows = {r[0]: r for r in await cur.fetchall()}
 
-    assert log_rows["LonguroMint"][1] == "v6.1"
+    assert log_rows["LonguroMint"][1] == "v7.2"
     assert log_rows["LonguroMint"][2] == 1
     assert log_rows["LonguroMint"][4] > 0.0
     assert log_rows["NickiZeroSellMint"][2] == 1
@@ -923,7 +923,19 @@ async def test_v5_1_gta_20k_cap_no_holder_or_devmints_cap_and_txs_cu_fallback(
     from src.prefilter import evaluate_prefilter
 
     db_file = tmp_path / "v5_1.sqlite"
-    cfg = ScannerConfig(db_path=db_file, revival_mode=True)
+    cfg = ScannerConfig(
+        db_path=db_file,
+        revival_mode=True,
+        sniper_max_mcap_organic_usd=20000.0,
+        sniper_max_mcap_catalyst_usd=20000.0,
+        sniper_armed_max_mcap_usd=30000.0,
+        sniper_min_holders_organic=0,
+        sniper_min_holders_catalyst=0,
+        birdeye_daily_cu_budget=80000,
+        birdeye_screener_daily_cu=42000,
+        birdeye_turbo_daily_cu=4000,
+        birdeye_txs_daily_cu=34000,
+    )
     assert cfg.birdeye_screener_daily_cu == 42000
     assert cfg.birdeye_turbo_daily_cu == 4000
     assert cfg.birdeye_txs_daily_cu == 34000
@@ -1164,7 +1176,15 @@ async def test_v5_2_mev_stampede_exemptions_and_mid_mcap_momentum_guards(
     assert "again" not in extract_keywords("SHIT", "Ah shit, here we go again.")
 
     db_file = tmp_path / "v5_2.sqlite"
-    cfg = ScannerConfig(db_path=db_file, revival_mode=True)
+    cfg = ScannerConfig(
+        db_path=db_file,
+        revival_mode=True,
+        sniper_max_mcap_organic_usd=20000.0,
+        sniper_max_mcap_catalyst_usd=20000.0,
+        sniper_armed_max_mcap_usd=30000.0,
+        sniper_min_holders_organic=0,
+        sniper_min_holders_catalyst=0,
+    )
     store = StateStore(db_file)
     await store.open()
 
@@ -1484,7 +1504,11 @@ async def test_v5_3_catalyst_floor_equalization_and_below_72_catalyst_suppressio
     tmp_path: Path,
 ) -> None:
     db_file = tmp_path / "v5_3.sqlite"
-    cfg = ScannerConfig(db_path=db_file, revival_mode=True)
+    cfg = ScannerConfig(
+        db_path=db_file,
+        revival_mode=True,
+        sniper_min_holders_catalyst=0,
+    )
     assert cfg.sniper_min_buy_vol_catalyst_usd == 900.0
     assert cfg.sniper_min_net_inflow_catalyst_usd == 550.0
     assert cfg.sniper_min_buyers_catalyst == 5
@@ -1683,11 +1707,11 @@ async def test_v5_3_catalyst_floor_equalization_and_below_72_catalyst_suppressio
     ) as cur:
         log_map = {r[0]: (r[1], r[2], r[3]) for r in await cur.fetchall()}
 
-    assert log_map["CatLowBuy720"] == ("v6.1", 0, "insufficient_buy_vol")
-    assert log_map["CatFourBuyers"] == ("v6.1", 0, "insufficient_buyers")
-    assert log_map["CatSub72Score"] == ("v6.1", 0, "score_below_sniper_min")
-    assert log_map["DogcoinStrongOrg"] == ("v6.1", 1, "")
-    assert log_map["HighConvCatWinner"] == ("v6.1", 1, "")
+    assert log_map["CatLowBuy720"] == ("v7.2", 0, "insufficient_buy_vol")
+    assert log_map["CatFourBuyers"] == ("v7.2", 0, "insufficient_buyers")
+    assert log_map["CatSub72Score"] == ("v7.2", 0, "score_below_sniper_min")
+    assert log_map["DogcoinStrongOrg"] == ("v7.2", 1, "")
+    assert log_map["HighConvCatWinner"] == ("v7.2", 1, "")
 
     await jup.close()
     await be.close()
@@ -1702,10 +1726,16 @@ async def test_v5_4_sub900_stairstep_block_stampede_and_mid_conviction(
     from dataclasses import replace
 
     db_file = tmp_path / "v5_4.sqlite"
-    cfg = ScannerConfig(db_path=db_file, revival_mode=True)
+    cfg = ScannerConfig(
+        db_path=db_file,
+        revival_mode=True,
+        sniper_max_mcap_organic_usd=20000.0,
+        sniper_armed_max_mcap_usd=30000.0,
+    )
     assert cfg.sniper_zero_sell_min_net_inflow_organic_usd == 900.0
-    assert cfg.birdeye_screener_daily_cu == 42000
-    assert cfg.birdeye_turbo_daily_cu == 4000
+    assert cfg.birdeye_screener_daily_cu == 37500
+    assert cfg.birdeye_turbo_daily_cu == 7000
+    assert cfg.birdeye_txs_daily_cu == 38000
     assert cfg.birdeye_turbo_interval_sec == 45.0
 
     store = StateStore(db_file)
@@ -1828,11 +1858,11 @@ async def test_v5_4_sub900_stairstep_block_stampede_and_mid_conviction(
     ) as cur:
         log_map = {r[0]: (r[1], r[2], r[3]) for r in await cur.fetchall()}
 
-    assert log_map["CiThinStair"] == ("v6.1", 0, "insufficient_buy_vol")
-    assert log_map["PumpcatThinStair"] == ("v6.1", 0, "insufficient_buy_vol")
-    assert log_map["VisitzThinStair"] == ("v6.1", 0, "insufficient_buy_vol")
-    assert log_map["SiStampedeWinner"] == ("v6.1", 1, "")
-    assert log_map["OptimisticConvictionWinner"] == ("v6.1", 1, "")
+    assert log_map["CiThinStair"] == ("v7.2", 0, "insufficient_buy_vol")
+    assert log_map["PumpcatThinStair"] == ("v7.2", 0, "insufficient_buy_vol")
+    assert log_map["VisitzThinStair"] == ("v7.2", 0, "insufficient_buy_vol")
+    assert log_map["SiStampedeWinner"] == ("v7.2", 1, "")
+    assert log_map["OptimisticConvictionWinner"] == ("v7.2", 1, "")
 
     await jup.close()
     await be.close()
@@ -1848,7 +1878,12 @@ async def test_v5_5_cyberleek_organic_protection_skew_tightening_and_30k_armed_c
     from src.models import NewLaunchEvent
 
     db_file = tmp_path / "v5_5.sqlite"
-    cfg = ScannerConfig(db_path=db_file, revival_mode=True)
+    cfg = ScannerConfig(
+        db_path=db_file,
+        revival_mode=True,
+        sniper_max_mcap_organic_usd=20000.0,
+        sniper_armed_max_mcap_usd=30000.0,
+    )
     assert cfg.sniper_stampede_min_buy_skew == 0.68
     assert cfg.sniper_stampede_ultra_min_buyers == 18
     assert cfg.sniper_stampede_ultra_min_buy_skew == 0.62
@@ -2069,11 +2104,11 @@ async def test_v5_5_cyberleek_organic_protection_skew_tightening_and_30k_armed_c
     ) as cur:
         log_map = {r[0]: (r[1], r[2], r[3]) for r in await cur.fetchall()}
 
-    assert log_map["BrianCatalystFade"] == ("v6.1", 0, "heavy_sell_distribution")
-    assert log_map["TompearlDecayFade"] == ("v6.1", 0, "heavy_sell_distribution")
-    assert log_map["CyberleekOrgWinner"] == ("v6.1", 1, "")
-    assert log_map["OrangesWinner"] == ("v6.1", 1, "")
-    assert log_map["KimbtcBreakoutWinner"] == ("v6.1", 1, "")
+    assert log_map["BrianCatalystFade"] == ("v7.2", 0, "heavy_sell_distribution")
+    assert log_map["TompearlDecayFade"] == ("v7.2", 0, "heavy_sell_distribution")
+    assert log_map["CyberleekOrgWinner"] == ("v7.2", 1, "")
+    assert log_map["OrangesWinner"] == ("v7.2", 1, "")
+    assert log_map["KimbtcBreakoutWinner"] == ("v7.2", 1, "")
 
     await jup.close()
     await be.close()
@@ -2248,7 +2283,7 @@ async def test_v5_6_max_score_cap_and_txs_cu_trim(tmp_path: Path) -> None:
     from dataclasses import replace
 
     db_file = tmp_path / "v5_6.sqlite"
-    cfg = ScannerConfig(db_path=db_file, revival_mode=True)
+    cfg = ScannerConfig(db_path=db_file, revival_mode=True, sniper_2d_scoring_enabled=False)
     assert cfg.sniper_max_alert_score == 80.9
     assert cfg.sniper_max_catalyst_alert_score == 80.9
     assert cfg.sniper_tape_buyer_poll_cooldown_sec == 20.0
@@ -2363,6 +2398,7 @@ async def test_v5_6_max_score_cap_and_txs_cu_trim(tmp_path: Path) -> None:
         usd_price=0.0000062,
         created_at_ts=t0 - 2 * 86400.0,
         launchpad="pump.fun",
+        holder_count=90,
         vol_5m=50.0,
         buy_vol_5m=50.0,
         vol_1h=50.0,
@@ -2440,8 +2476,8 @@ async def test_v5_6_max_score_cap_and_txs_cu_trim(tmp_path: Path) -> None:
     ) as cur:
         log_map = {r[0]: (r[1], r[2], r[3]) for r in await cur.fetchall()}
 
-    assert log_map["ConwayBlowoffPreArm"] == ("v6.1", 0, "score_above_sniper_max")
-    assert log_map["SolFaucPostHoldBlowoff"] == ("v6.1", 0, "score_above_sniper_max")
+    assert log_map["ConwayBlowoffPreArm"] == ("v7.2", 0, "score_above_sniper_max")
+    assert log_map["SolFaucPostHoldBlowoff"] == ("v7.2", 0, "score_above_sniper_max")
 
     await jup.close()
     await be.close()

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 import httpx
 from pydantic import SecretStr
 import pytest

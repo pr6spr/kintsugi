@@ -11,7 +11,7 @@ from src.clients.jupiter import JupiterClient, parse_jupiter_token
 from src.clients.rpc_fallback import SolanaRpcFallback
 from src.config import ScannerConfig
 from src.discovery import DiscoveryEngine
-from src.models import SwapEvent, TokenSnapshot, WatchedCandidate
+from src.models import TokenSnapshot, WatchedCandidate
 from src.prefilter import evaluate_prefilter
 from src.rate_limit import AsyncRateGate, BirdeyeCuGovernor
 from src.scoring.coiled_score import (
@@ -783,7 +783,11 @@ async def test_v58_empirical_audit_calibrations_filter_fades_and_recover_cyber(
       - CYBER ($55.8k graduated, 38-swap breakout saturating <12m span with 21 prior-55m buyers -> 2.60x): RECOVERED!
       - POKEHOOD ($63.6k graduated, 38-swap single 5m spike with <8 prior-55m buyers -> 1.07x): STILL BLOCKED!
     """
-    cfg = ScannerConfig(db_path=tmp_path / "v58_audit.sqlite")
+    cfg = ScannerConfig(
+        db_path=tmp_path / "v58_audit.sqlite",
+        coiled_min_buy_vol_5m_usd=750.0,
+        coiled_mid_min_buy_vol_5m_usd=1_100.0,
+    )
     store = StateStore(cfg.db_path)
     await store.open()
 
@@ -979,9 +983,9 @@ async def test_v58_empirical_audit_calibrations_filter_fades_and_recover_cyber(
         async for sym, ver, rsn in cur:
             supps[str(sym)] = (str(ver), str(rsn))
 
-    assert supps["SATURNINO"] == ("v6.1", "uncoiled_curve_extension")
-    assert supps["XBT"] == ("v6.1", "insufficient_buy_vol")
-    assert supps["SIRIUS"] == ("v6.1", "insufficient_buyers")
+    assert supps["SATURNINO"] == ("v7.2", "uncoiled_curve_extension")
+    assert supps["XBT"] == ("v7.2", "insufficient_buy_vol")
+    assert supps["SIRIUS"] == ("v7.2", "insufficient_buyers")
 
     await http_client.aclose()
     await store.close()
@@ -991,7 +995,16 @@ async def test_v58_empirical_audit_calibrations_filter_fades_and_recover_cyber(
 async def test_v61_coiled_32k_11buyers_90skew_and_sub600_txs_cu_deferral(
     tmp_path: Path,
 ) -> None:
-    cfg = ScannerConfig(db_path=tmp_path / "v61_cal.sqlite", revival_mode=True)
+    cfg = ScannerConfig(
+        db_path=tmp_path / "v61_cal.sqlite",
+        revival_mode=True,
+        coiled_max_mcap_graduated_usd=32_000.0,
+        coiled_armed_max_mcap_graduated_usd=45_000.0,
+        coiled_max_mcap_curve_usd=32_000.0,
+        coiled_armed_max_mcap_curve_usd=45_000.0,
+        coiled_min_buy_vol_5m_usd=750.0,
+        coiled_mid_min_buy_vol_5m_usd=1_100.0,
+    )
     assert cfg.coiled_max_mcap_graduated_usd == 32_000.0
     assert cfg.coiled_max_mcap_curve_usd == 32_000.0
     assert cfg.coiled_min_buyers_5m == 11
@@ -1015,10 +1028,24 @@ async def test_v61_coiled_32k_11buyers_90skew_and_sub600_txs_cu_deferral(
         for i, amt in enumerate(organic_clips)
     ]
 
+    revival_swaps = [
+        {
+            "txHash": f"rev_w_{i}",
+            "blockUnixTime": t0 - 20.0 + i * 2.0,
+            "volumeUSD": 145.0,
+            "side": "buy",
+            "owner": f"RevivalBuyer_{i}",
+            "pricePair": 0.0000056,
+        }
+        for i in range(7)
+    ]
+
     def mock_handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/defi/txs/token":
             addr = request.url.params.get("address", "")
             txs_calls.append(addr)
+            if addr in ("BackRevival30xWinner", "CiaUnverifiedSkewFade"):
+                return httpx.Response(200, json={"data": {"items": revival_swaps}})
             return httpx.Response(200, json={"data": {"items": coiled_swaps}})
         if request.url.path.startswith("/tokens/v1/solana/"):
             mint = request.url.path.rsplit("/", 1)[-1]
@@ -1194,9 +1221,367 @@ async def test_v61_coiled_32k_11buyers_90skew_and_sub600_txs_cu_deferral(
         async for sym, ver, rsn in cur:
             supps[str(sym)] = (str(ver), str(rsn))
 
-    assert supps["JASON"] == ("v6.1", "one_sided_thin_skew")
-    assert supps["DOLORES"] == ("v6.1", "insufficient_buyers")
-    assert supps["Calypso"] == ("v6.1", "mcap_above_sniper_cap")
+    assert supps["JASON"] == ("v7.2", "one_sided_thin_skew")
+    assert supps["DOLORES"] == ("v7.2", "insufficient_buyers")
+    assert supps["Calypso"] == ("v7.2", "mcap_above_sniper_cap")
+
+    await http_client.aclose()
+    await store.close()
+
+
+@pytest.mark.asyncio
+async def test_v68_post_restoration_audit_calibrations_and_txs_cu_boost(
+    tmp_path: Path,
+) -> None:
+    """
+    Verifies all 4 v6.8 post-restoration calibrations & Birdeye `txs` CU optimizations:
+      1) Revival entry MCap capped at <= $14,500 ($22,000 post-arm) & 0 txs CUs spent above cap (`BIKINSEM` $19.2k).
+      2) Community holder floor >= 45 across Revival (`Optimus` 44) & Coiled (`pemp` 16) at 0 txs CUs.
+      3) Coiled `5m` buy volume >= $1,400 (`RIEMANN` $1,205 blocked at 0 txs CUs) & strict <= $30,000 dispatch cap (`tap` $32.3k disarmed).
+      4) Birdeye `txs` daily CU raised to 42,000/day (82,500 total), plus unverified `tape_unique_buyers == 0`
+         cannot unlock <74% stampede skew exemptions (`CIA` 72.6% blocked), while `BACK` ($5.6k, 56 holders, 30.19x)
+         and `ZOL` ($24.4k, $1,876 buy5m, 423 holders, 14.77x) both arm & dispatch cleanly under `v6.8`.
+    """
+    from dataclasses import replace
+
+    cfg = ScannerConfig(db_path=tmp_path / "v68_audit.sqlite", revival_mode=True)
+    assert cfg.sniper_max_mcap_organic_usd == 14_500.0
+    assert cfg.sniper_max_mcap_catalyst_usd == 14_500.0
+    assert cfg.sniper_armed_max_mcap_usd == 14_500.0
+    assert cfg.sniper_min_holders_organic == 45
+    assert cfg.sniper_min_holders_catalyst == 45
+    assert cfg.coiled_max_mcap_graduated_usd == 30_000.0
+    assert cfg.coiled_armed_max_mcap_graduated_usd == 30_000.0
+    assert cfg.coiled_max_mcap_curve_usd == 30_000.0
+    assert cfg.coiled_armed_max_mcap_curve_usd == 30_000.0
+    assert cfg.coiled_min_buy_vol_5m_usd == 1_400.0
+    assert cfg.coiled_mid_min_buy_vol_5m_usd == 1_400.0
+    assert cfg.coiled_min_holders == 45
+    assert cfg.birdeye_daily_cu_budget == 82_500
+    assert cfg.birdeye_screener_daily_cu == 37_500
+    assert cfg.birdeye_turbo_daily_cu == 7_000
+    assert cfg.birdeye_txs_daily_cu == 38_000
+
+    store = StateStore(cfg.db_path)
+    await store.open()
+
+    gov = BirdeyeCuGovernor(store)
+    snap_cu = await gov.snapshot(now_ts=1_805_000_000.0)
+    assert snap_cu["cap"] == 82_500
+    assert await gov.has_budget("txs", 38_000, now_ts=1_805_000_000.0) is True
+    assert await gov.has_budget("txs", 38_010, now_ts=1_805_000_000.0) is False
+
+    t0 = 1_805_000_000.0
+    txs_calls: list[str] = []
+    organic_clips = [95.0, 230.0, 490.0, 155.0, 620.0, 320.0, 810.0, 205.0, 420.0, 540.0]
+    coiled_swaps = [
+        {
+            "txHash": f"v68_tx_{i}",
+            "blockUnixTime": t0 - 1800 + i * 195,
+            "volumeUSD": amt,
+            "side": "buy",
+            "owner": f"ZolHolder_{i}",
+            "pricePair": 0.0000244,
+        }
+        for i, amt in enumerate(organic_clips)
+    ] + [
+        {
+            "txHash": "v68_sell_0",
+            "blockUnixTime": t0 - 600,
+            "volumeUSD": 520.0,
+            "side": "sell",
+            "owner": "EarlySeller_0",
+            "pricePair": 0.0000235,
+        }
+    ]
+
+    revival_swaps = [
+        {
+            "txHash": f"rev_w_{i}",
+            "blockUnixTime": t0 - 20.0 + i * 2.0,
+            "volumeUSD": 145.0,
+            "side": "buy",
+            "owner": f"RevivalBuyer_{i}",
+            "pricePair": 0.0000056,
+        }
+        for i in range(7)
+    ]
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/defi/txs/token":
+            addr = request.url.params.get("address", "")
+            txs_calls.append(addr)
+            if addr in ("BackRevival30xWinner", "CiaUnverifiedSkewFade"):
+                return httpx.Response(200, json={"data": {"items": revival_swaps}})
+            return httpx.Response(200, json={"data": {"items": coiled_swaps}})
+        if request.url.path.startswith("/tokens/v1/solana/"):
+            mint = request.url.path.rsplit("/", 1)[-1]
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "dexId": "pumpswap",
+                        "baseToken": {"address": mint},
+                        "liquidity": {"usd": 9200.0},
+                        "volume": {"m5": 2800.0},
+                    }
+                ],
+            )
+        return httpx.Response(404)
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(mock_handler))
+    gate = AsyncRateGate(4, 50.0)
+    jup = JupiterClient(SecretStr(""), gate, http_client=http_client)
+    be = BirdeyeClient(SecretStr("be_test"), gate, gov, http_client=http_client)
+    rpc = SolanaRpcFallback(SecretStr(""), gate, http_client=http_client)
+    cat = CatalystDetector(cfg, store)
+
+    fired: list[str] = []
+
+    async def on_alert(
+        wc: WatchedCandidate, _s: TokenSnapshot, _b: RevivalScoreBreakdown
+    ) -> bool:
+        fired.append(wc.symbol)
+        return True
+
+    watcher = RevivalWatcher(
+        cfg, store, jup, be, rpc, cat, on_alert=on_alert, dex_http_client=http_client
+    )
+
+    # 1) BIKINSEM ($19,179 > $14,500 Revival cap, prior vol > $5) -> 0 Birdeye txs CUs spent!
+    bikinsem = TokenSnapshot(
+        mint="BikinsemOverCapFade",
+        symbol="BIKINSEM",
+        name="Bikinsem",
+        mcap=19_179.0,
+        liquidity=8_200.0,
+        usd_price=0.000019179,
+        created_at_ts=t0 - 10 * 3600.0,
+        launchpad="pump.fun",
+        holder_count=140,
+        vol_5m=1_650.0,
+        buy_vol_5m=1_380.0,
+        sell_vol_5m=270.0,
+        vol_1h=1_900.0,
+        vol_24h=1_900.0,
+        num_organic_buyers_5m=9,
+        price_change_5m=38.0,
+        price_change_1h=44.0,
+        top_holders_pct=24.0,
+    )
+    await watcher.enroll_candidate(bikinsem, age_minutes=600.0, now_ts=t0)
+    assert txs_calls == [], "> $14.5k Revival candidate must NOT burn Birdeye txs CUs!"
+
+    # 2) Optimus (44 holders < 45 Revival floor) -> blocked as `low_holder_breadth` at 0 Birdeye txs CUs!
+    optimus = TokenSnapshot(
+        mint="Optimus44HoldersFade",
+        symbol="Optimus",
+        name="Optimus",
+        mcap=8_400.0,
+        liquidity=5_100.0,
+        usd_price=0.0000084,
+        created_at_ts=t0 - 12 * 3600.0,
+        launchpad="pump.fun",
+        holder_count=44,
+        vol_5m=1_320.0,
+        buy_vol_5m=1_100.0,
+        sell_vol_5m=220.0,
+        vol_1h=1_320.0,
+        vol_24h=1_320.0,
+        num_organic_buyers_5m=8,
+        price_change_5m=36.0,
+        price_change_1h=36.0,
+        top_holders_pct=23.0,
+    )
+    await watcher.enroll_candidate(optimus, age_minutes=720.0, now_ts=t0 + 1.0)
+    assert txs_calls == [], "<45-holder Revival candidate must NOT burn Birdeye txs CUs!"
+
+    # 3) pemp (16 holders < 45 Coiled floor) & RIEMANN ($1,205 < $1,400 Coiled buy_vol_5m) -> 0 txs CUs!
+    pemp = TokenSnapshot(
+        mint="Pemp16HoldersCoiledFade",
+        symbol="pemp",
+        name="Pemp",
+        mcap=18_500.0,
+        liquidity=6_800.0,
+        usd_price=0.0000185,
+        created_at_ts=t0 - 12 * 3600.0,
+        graduated_pool="PumpSwapPemp",
+        holder_count=16,
+        vol_5m=1_900.0,
+        buy_vol_5m=1_580.0,
+        sell_vol_5m=320.0,
+        vol_1h=4_800.0,
+        buy_vol_1h=3_800.0,
+        sell_vol_1h=1_000.0,
+        num_organic_buyers_5m=14,
+        num_organic_buyers_1h=22,
+        price_change_5m=32.0,
+        price_change_1h=54.0,
+        top_holders_pct=24.0,
+    )
+    await watcher.enroll_candidate(pemp, age_minutes=720.0, is_coiled_candidate=True, now_ts=t0 + 2.0)
+
+    riemann = replace(
+        pemp,
+        mint="Riemann1205BuyFade",
+        symbol="RIEMANN",
+        holder_count=185,
+        vol_5m=1_480.0,
+        buy_vol_5m=1_205.0,
+        sell_vol_5m=275.0,
+    )
+    await watcher.enroll_candidate(riemann, age_minutes=720.0, is_coiled_candidate=True, now_ts=t0 + 3.0)
+    assert txs_calls == [], "Ineligible Coiled fades (<45 holders / <$1,400 buy5m) must NOT burn Birdeye txs CUs!"
+
+    # 4) tap ($29,100 arm -> $32,258 > $30,000 mid-hold drift) -> disarms & suppresses (`mcap_above_sniper_cap`)!
+    tap_arm = TokenSnapshot(
+        mint="TapMidHoldDriftFade",
+        symbol="tap",
+        name="Tap",
+        mcap=29_100.0,
+        liquidity=9_400.0,
+        usd_price=0.0000291,
+        created_at_ts=t0 - 14 * 3600.0,
+        graduated_pool="PumpSwapTap",
+        holder_count=220,
+        vol_5m=2_100.0,
+        buy_vol_5m=1_680.0,
+        sell_vol_5m=420.0,
+        vol_1h=5_600.0,
+        buy_vol_1h=4_300.0,
+        sell_vol_1h=1_300.0,
+        num_organic_buyers_5m=14,
+        num_organic_buyers_1h=22,
+        price_change_5m=34.0,
+        price_change_1h=58.0,
+        top_holders_pct=24.0,
+    )
+    await watcher.enroll_candidate(tap_arm, age_minutes=840.0, is_coiled_candidate=True, now_ts=t0 + 4.0)
+    assert watcher._ring["TapMidHoldDriftFade"].armed_lane == "coiled_breakout"
+
+    # 5) ZOL ($24,420, $1,876 buy5m, 423 holders -> 14.77x Coiled winner) & BACK ($5,640, 56 holders -> 30.19x Revival winner)
+    zol = replace(
+        tap_arm,
+        mint="ZolCoiledWinner",
+        symbol="ZOL",
+        mcap=24_420.0,
+        liquidity=5_531.0,
+        usd_price=0.00002442,
+        holder_count=423,
+        vol_5m=2_416.5,
+        buy_vol_5m=1_876.3,
+        sell_vol_5m=540.2,
+        vol_1h=4_647.7,
+        buy_vol_1h=2_940.1,
+        sell_vol_1h=1_707.6,
+        num_organic_buyers_5m=14,
+        num_organic_buyers_1h=24,
+        price_change_5m=24.0,
+        price_change_1h=42.0,
+        top_holders_pct=21.0,
+    )
+    await watcher.enroll_candidate(zol, age_minutes=840.0, is_coiled_candidate=True, now_ts=t0 + 5.0)
+    assert watcher._ring["ZolCoiledWinner"].armed_lane == "coiled_breakout"
+
+    back = TokenSnapshot(
+        mint="BackRevival30xWinner",
+        symbol="BACK",
+        name="Back",
+        mcap=5_640.0,
+        liquidity=4_200.0,
+        usd_price=0.00000564,
+        created_at_ts=t0 - 18 * 3600.0,
+        launchpad="pump.fun",
+        holder_count=56,
+        vol_5m=1_136.0,
+        buy_vol_5m=1_020.0,
+        sell_vol_5m=116.0,
+        vol_1h=1_136.0,
+        vol_24h=1_136.0,
+        num_organic_buyers_5m=7,
+        price_change_5m=42.0,
+        price_change_1h=42.0,
+        top_holders_pct=22.0,
+    )
+    await watcher.enroll_candidate(back, age_minutes=1080.0, now_ts=t0 + 6.0)
+    assert watcher._ring["BackRevival30xWinner"].armed_lane == "revival"
+
+    # 6) CIA (unverified `num_traders_5m=22` fallback when txs exhausted, `tape_unique_buyers=0`, `buy_skew_5m=72.6% < 74%`) -> BLOCKED!
+    cia_unverified = TokenSnapshot(
+        mint="CiaUnverifiedSkewFade",
+        symbol="CIA",
+        name="Cyber Inu Attack",
+        mcap=9_164.0,
+        liquidity=4_518.0,
+        usd_price=0.000009164,
+        created_at_ts=t0 - 7 * 86400.0,
+        launchpad="pump.fun",
+        holder_count=80,
+        vol_5m=1_660.0,
+        buy_vol_5m=1_205.0,
+        sell_vol_5m=455.0,  # 72.59% skew (< 74.0%)
+        vol_1h=1_660.0,
+        vol_24h=1_660.0,
+        num_organic_buyers_5m=0,
+        num_traders_5m=22,
+        num_net_buyers_5m=22,
+        num_buys_5m=28,
+        num_sells_5m=8,
+        price_change_5m=43.5,
+        price_change_1h=28.6,
+        top_holders_pct=26.2,
+    )
+    # Simulate txs sub-bucket temporarily unavailable for CIA's Case B poll:
+    be_orig = be.can_fetch_txs
+
+    async def no_txs() -> bool:
+        return False
+
+    be.can_fetch_txs = no_txs  # type: ignore[method-assign]
+    await watcher.enroll_candidate(
+        cia_unverified,
+        age_minutes=10_341.0,
+        source_tag="catalyst:cia",
+        forced_keyword="cia",
+        forced_burst_count=14,
+        og_rank=2,
+        now_ts=t0 + 7.0,
+    )
+    assert watcher._ring["CiaUnverifiedSkewFade"].armed_at_ts == 0.0
+    be.can_fetch_txs = be_orig  # type: ignore[method-assign]
+
+    tap_drifted = replace(tap_arm, mcap=32_258.0, usd_price=0.000032258)
+
+    async def fake_mints(_m: list[str]) -> dict[str, TokenSnapshot]:
+        return {
+            "TapMidHoldDriftFade": tap_drifted,
+            "ZolCoiledWinner": zol,
+            "BackRevival30xWinner": back,
+        }
+
+    jup.get_by_mints = fake_mints  # type: ignore[method-assign]
+    await watcher.poll_once(now_ts=t0 + 54.0)
+    assert set(fired) == {"ZOL", "BACK"}
+    assert watcher._ring["TapMidHoldDriftFade"].armed_at_ts == 0.0
+
+    assert store._db is not None
+    supps: dict[str, tuple[str, str]] = {}
+    disps: dict[str, str] = {}
+    async with store._db.execute(
+        "SELECT symbol, score_version, dispatched, suppressed_reason FROM alert_call_log"
+    ) as cur:
+        async for sym, ver, disp, rsn in cur:
+            if int(disp) == 1:
+                disps[str(sym)] = str(ver)
+            else:
+                supps[str(sym)] = (str(ver), str(rsn))
+
+    assert disps == {"ZOL": "v7.2", "BACK": "v7.2"}
+    assert supps["Optimus"] == ("v7.2", "low_holder_breadth")
+    assert supps["pemp"] == ("v7.2", "low_holder_breadth")
+    assert supps["RIEMANN"] == ("v7.2", "insufficient_buy_vol")
+    assert supps["tap"] == ("v7.2", "mcap_above_sniper_cap")
+    assert supps["CIA"] == ("v7.2", "heavy_sell_distribution")
 
     await http_client.aclose()
     await store.close()

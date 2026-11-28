@@ -445,7 +445,15 @@ async def test_two_stage_upgrade_lifecycle_stealth_to_coiled_copycat_resilience_
     tmp_path: Path,
 ) -> None:
     db_file = tmp_path / "two_stage_upgrade.sqlite"
-    cfg = ScannerConfig(db_path=db_file, revival_mode=False, stealth_mode=True)
+    cfg = ScannerConfig(
+        db_path=db_file,
+        revival_mode=False,
+        stealth_mode=True,
+        coiled_max_mcap_graduated_usd=32_000.0,
+        coiled_armed_max_mcap_graduated_usd=45_000.0,
+        coiled_min_buy_vol_5m_usd=750.0,
+        coiled_mid_min_buy_vol_5m_usd=1_100.0,
+    )
     store = StateStore(db_file)
     await store.open()
 
@@ -709,8 +717,8 @@ async def test_two_stage_upgrade_lifecycle_stealth_to_coiled_copycat_resilience_
     ) as cur:
         logged = [(str(r[0]), str(r[1]), int(r[2]), float(r[3])) for r in await cur.fetchall()]
     assert logged == [
-        ("stealth_accum", "v6.1", 1, 24_300.0),
-        ("coiled_breakout", "v6.1", 1, 31_800.0),
+        ("stealth_accum", "v7.2", 1, 24_300.0),
+        ("coiled_breakout", "v7.2", 1, 31_800.0),
     ]
 
     await http_client.aclose()

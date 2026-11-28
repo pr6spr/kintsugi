@@ -97,6 +97,7 @@ test('the bought line names the ticket instead of the supply share', () => {
 /** Nothing taken on any v6.0 lane yet (a ledger before its first call, or the lane figures of an empty ledger). */
 const EMPTY_LANES: LaneFigures[] = [
   { lane: 'coiled breakout', calls: 0, closed: 0, meanReturn: null, hit2x: 0 },
+  { lane: 'pump verified', calls: 0, closed: 0, meanReturn: null, hit2x: 0 },
   { lane: 'strong organic', calls: 0, closed: 0, meanReturn: null, hit2x: 0 },
   { lane: 'high conviction', calls: 0, closed: 0, meanReturn: null, hit2x: 0 },
 ];
@@ -125,7 +126,7 @@ test('/paper with the ticket: notional cash below zero, the capital at risk, the
   ].join('\n'));
   // Before the first close there is no mean; with nothing open, no cost line; both lanes still show, empty.
   assert.equal(statusReport({ ...FIGURES, closed: 0, wins: 0, realizedUsd: 0, feesUsd: 0, meanReturn: null, lanes: EMPTY_LANES, open: [], openCostUsd: 0 }).split('\n').slice(1).join('\n'),
-    'Closed 0 · wins 0 · realised +$0.00 · fees $0.00\nBy lane (2× = printed 2× the call within 3 h):\ncoiled breakout · 0 calls\nstrong organic · 0 calls\nhigh conviction · 0 calls\nOpen 0');
+    'Closed 0 · wins 0 · realised +$0.00 · fees $0.00\nBy lane (2× = printed 2× the call within 3 h):\ncoiled breakout · 0 calls\npump verified · 0 calls\nstrong organic · 0 calls\nhigh conviction · 0 calls\nOpen 0');
   // Cash-gated fixed ticket ($500 ticket on $20,000 real capital) shows equity + return % on startUsd:
   assert.equal(
     statusReport({ ...FIGURES, ticketUsd: 500, cashGate: true, startUsd: 20_000, cashUsd: 19_000, equityUsd: 21_500 }).split('\n')[0],
@@ -209,17 +210,29 @@ test('a call\'s lane comes from Kintsugi v6.0 accumulation labels and legacy con
   assert.equal(laneOf(null), 'strong organic');
   assert.equal(laneOf(undefined), 'strong organic');
   assert.equal(laneOf(''), 'strong organic');
+  assert.equal(laneOf('ALPHA CONVERGENCE', 76.2), 'alpha convergence');
+  assert.equal(laneOf('', 76.2, 'alpha_convergence'), 'alpha convergence');
+  assert.equal(laneOf('', 76.2, 'stealth_accum'), 'stealth accumulation');
+  assert.equal(laneOf('', 76.2, 'coiled_breakout'), 'coiled breakout');
+  assert.equal(laneOf('', 76.2, 'pump_verified'), 'pump verified');
   assert.equal(laneOf('STEALTH ACCUMULATION', 74.2), 'stealth accumulation');
+  assert.equal(laneOf('PUMP VERIFIED', 79.8), 'pump verified');
   assert.equal(laneOf('COILED BREAKOUT', 72.1), 'coiled breakout');
   assert.equal(laneOf('STRONG ORGANIC REVIVAL', 69.0), 'strong organic');
   assert.equal(laneOf('HIGH CONVICTION REVIVAL', 73.4), 'high conviction');
   assert.equal(laneOf('', 79.6), 'high conviction');
-  assert.deepEqual([...LANES], ['coiled breakout', 'strong organic', 'high conviction']);
+  assert.deepEqual([...LANES], ['coiled breakout', 'pump verified', 'strong organic', 'high conviction']);
+  assert.equal(parseLane('alpha'), 'alpha convergence');
+  assert.equal(parseLane('alpha-convergence'), 'alpha convergence');
+  assert.equal(parseLane('alpha_convergence'), 'alpha convergence');
+  assert.equal(parseLane('alpha convergence'), 'alpha convergence');
   assert.equal(parseLane('stealth'), 'stealth accumulation');
+  assert.equal(parseLane('pump-verified'), 'pump verified');
+  assert.equal(parseLane('verified'), 'pump verified');
   assert.equal(parseLane('coiled-breakout'), 'coiled breakout');
   assert.equal(parseLane('strong organic'), 'strong organic');
   assert.equal(parseLane('high-conviction'), 'high conviction');
-  assert.throws(() => parseLane('pool'), /--lane takes/);
+  assert.throws(() => parseLane('pool'), /--lane takes 'alpha convergence'/);
 });
 
 test('callsAfter reads dispatched=1 calls from alert_call_log and maps their Kintsugi lanes', () => {
@@ -256,8 +269,8 @@ test('the ledger by lane: a position without a lane defaults to coiled breakout,
   store.insertPosition(row(4, 'open', 500, 200, { lane: 'strong organic', hit2xAt: null }));
   store.insertPosition(row(5, 'open', 500, 0, { lane: 'pool', hit2xAt: T0 }));
   const lanes = store.byLane();
-  assert.deepEqual(lanes.map(lane => lane.lane), ['coiled breakout', 'strong organic', 'high conviction', 'pool']);
-  const [coiled, strong, _high, pool] = lanes as [LaneFigures, LaneFigures, LaneFigures, LaneFigures];
+  assert.deepEqual(lanes.map(lane => lane.lane), ['coiled breakout', 'pump verified', 'strong organic', 'high conviction', 'pool']);
+  const [coiled, _verified, strong, _high, pool] = lanes as [LaneFigures, LaneFigures, LaneFigures, LaneFigures, LaneFigures];
   assert.deepEqual({ ...coiled, meanReturn: +coiled.meanReturn!.toFixed(12) }, { lane: 'coiled breakout', calls: 2, closed: 2, meanReturn: +((0.6 - 0.8) / 2).toFixed(12), hit2x: 0 });
   assert.deepEqual({ ...strong, meanReturn: +strong.meanReturn!.toFixed(12) }, { lane: 'strong organic', calls: 2, closed: 1, meanReturn: -0.05, hit2x: 1 });
   assert.deepEqual(pool, { lane: 'pool', calls: 1, closed: 0, meanReturn: null, hit2x: 1 });

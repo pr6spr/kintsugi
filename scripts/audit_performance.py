@@ -37,9 +37,9 @@ from src.rate_limit import AsyncRateGate  # noqa: E402
 
 TZ_LOCAL = ZoneInfo("Europe/Istanbul")
 RE_ARMED = re.compile(
-    r"^(\S+)\s+.*ARMED (SNIPER|STEALTH) (.+?) \(([A-Za-z0-9]{8})\) \| mc=\$(\d+) \| score=([\d.]+)"
+    r"^(\S+)\s+.*ARMED (SNIPER|STEALTH|VERIFIED) (.+?) \(([A-Za-z0-9]{8,48})\) \| mc=\$(\d+) \| score=([\d.]+)"
 )
-RE_SCORE_VER = re.compile(r'score_version\s*=\s*"([^"]+)"')
+RE_SCORE_VER = re.compile(r'(?:SCORE_VERSION|score_version)\s*=\s*"([^"]+)"')
 
 
 def fmt_local(ts: float) -> str:
@@ -167,9 +167,14 @@ def parse_armed_events(since_ts: float) -> list[dict[str, Any]]:
             {
                 "iso_ts": iso_ts,
                 "armed_at": arm_epoch,
-                "arm_kind": "stealth" if kind_s == "STEALTH" else "sniper",
+                "arm_kind": (
+                    "stealth"
+                    if kind_s == "STEALTH"
+                    else ("verified" if kind_s == "VERIFIED" else "sniper")
+                ),
                 "symbol": sym,
-                "prefix": pref,
+                "prefix": pref[:8],
+                "mint_hint": pref if len(pref) > 8 else "",
                 "armed_mc": int(mc_s),
                 "score": float(sc_s),
             }
@@ -256,12 +261,10 @@ async def fetch_dex_gecko_fallback(
     scan_price: float,
     scan_mcap: float,
     now_ts: float,
+    chain: str = "solana",
 ) -> dict[str, Any]:
-    """Zero-CU fallback via DexScreener highest-liquidity pool + GeckoTerminal OHLCV.
-
-    Captures post-graduation PumpSwap/Raydium peaks (e.g. DOGCOIN 22.2x) even when
-    Birdeye daily CU is capped or Jupiter's spot quote is skewed by a $2 arb pool.
-    """
+    """Zero-CU fallback via DexScreener highest-liquidity pool + GeckoTerminal OHLCV."""
+    chain_clean = (chain or "solana").strip().lower()
     supply_est = (
         (scan_mcap / scan_price)
         if (scan_price and scan_price > 0)
@@ -278,7 +281,7 @@ async def fetch_dex_gecko_fallback(
                 pairs = [
                     p
                     for p in ((dx_resp.json() or {}).get("pairs") or [])
-                    if p.get("chainId") == "solana"
+                    if p.get("chainId") == chain_clean
                 ]
                 pairs.sort(
                     key=lambda p: float((p.get("liquidity") or {}).get("usd") or 0.0),
@@ -302,7 +305,7 @@ async def fetch_dex_gecko_fallback(
     async with dex_gate.acquire():
         try:
             gt_resp = await client.get(
-                f"https://api.geckoterminal.com/api/v2/networks/solana/pools/{pair_addr}/ohlcv/minute",
+                f"https://api.geckoterminal.com/api/v2/networks/{chain_clean}/pools/{pair_addr}/ohlcv/minute",
                 params={"aggregate": agg, "limit": 300, "currency": "usd"},
             )
             if gt_resp.status_code != 200:
@@ -524,7 +527,11 @@ async def run_audit(args: argparse.Namespace) -> dict[str, Any]:
     all_mints = sorted(
         {r["mint"] for r in call_rows}
         | {w["mint"] for w in watched_rows}
-        | {prefix_to_mint[e["prefix"]] for e in armed_events if e["prefix"] in prefix_to_mint}
+        | {
+            e["mint_hint"] or prefix_to_mint[e["prefix"]]
+            for e in armed_events
+            if e.get("mint_hint") or e["prefix"] in prefix_to_mint
+        }
     )
 
     jup_gate = AsyncRateGate(max_concurrency=3, max_rps=5.0)
@@ -542,15 +549,36 @@ async def run_audit(args: argparse.Namespace) -> dict[str, Any]:
             rate_gate=jup_gate,
             http_client=http_client,
         )
-        snaps = await jup.get_by_mints(all_mints) if all_mints else {}
+        sol_mints = [m for m in all_mints if not m.lower().startswith("0x")]
+        snaps = await jup.get_by_mints(sol_mints) if sol_mints else {}
 
         async def get_ohlcv_cached(
-            mint: str, start_ts: float, scan_px: float, scan_mc: float, force: bool = False
+            mint: str,
+            start_ts: float,
+            scan_px: float,
+            scan_mc: float,
+            force: bool = False,
+            chain: str = "solana",
         ) -> dict[str, Any]:
             nonlocal ohlcv_used, dex_fallback_used
             bucket_key = (mint, int(start_ts // 60))
             if bucket_key in ohlcv_cache:
                 return ohlcv_cache[bucket_key]
+            chain_norm = "robinhood" if mint.lower().startswith("0x") else (chain or "solana")
+            if chain_norm != "solana":
+                dex_fallback_used += 1
+                res = await fetch_dex_gecko_fallback(
+                    http_client,
+                    dex_gate,
+                    mint,
+                    start_ts,
+                    scan_px,
+                    scan_mc,
+                    now_ts,
+                    chain=chain_norm,
+                )
+                ohlcv_cache[bucket_key] = res
+                return res
             if not force and ohlcv_used >= ohlcv_budget:
                 return {"skipped": "ohlcv_budget"}
             ohlcv_used += 1
@@ -721,12 +749,16 @@ async def run_audit(args: argparse.Namespace) -> dict[str, Any]:
         armed_audit: list[dict[str, Any]] = []
         for ev in armed_events:
             pref = ev["prefix"]
-            mint = prefix_to_mint.get(pref, "")
+            mint = ev.get("mint_hint") or prefix_to_mint.get(pref, "")
             snap_now = snaps.get(mint) if mint else None
             now_mc = snap_now.mcap if snap_now else 0.0
             armed_mc = float(ev["armed_mc"] or 1.0)
             fired = mint in live_mint_set
-            hold_window = 200.0 if ev.get("arm_kind") == "stealth" else 65.0
+            hold_window = (
+                200.0
+                if ev.get("arm_kind") == "stealth"
+                else (45.0 if ev.get("arm_kind") == "verified" else 65.0)
+            )
             holding_now = (not fired) and (now_ts - float(ev["armed_at"]) < hold_window)
 
             peak_mc = max(armed_mc, now_mc)
@@ -972,12 +1004,16 @@ def render_markdown(report: dict[str, Any]) -> str:
         for c in report["live_calls"]:
             dd = f"{c['dd_before_peak_x']}x" if c["dd_before_peak_x"] is not None else "-"
             lane_tag = (
-                "stealth"
-                if c.get("setup_type") == "stealth_accum"
+                "alpha"
+                if c.get("setup_type") == "alpha_convergence"
                 else (
-                    "coiled"
-                    if c.get("setup_type") == "coiled_breakout"
-                    else ("cat" if c.get("cat") else "revival")
+                    "stealth"
+                    if c.get("setup_type") == "stealth_accum"
+                    else (
+                        "coiled"
+                        if c.get("setup_type") == "coiled_breakout"
+                        else ("cat" if c.get("cat") else "revival")
+                    )
                 )
             )
             lines.append(
@@ -1037,7 +1073,83 @@ def render_markdown(report: dict[str, Any]) -> str:
                 f"win_open `${u['window_open_mc']:,}` -> peak `${u['peak_mc']:,}` (`{u['window_x']}x`), now `${u['now_mc']:,}`"
             )
 
+    gate_ev = report.get("gate_ev_summary")
+    if gate_ev is not None:
+        lines.append("")
+        lines.append("## 5. Counterfactual Gate EV (Backfilled `alert_call_log` Peaks)")
+        if not gate_ev:
+            lines.append("_No backfilled suppressed outcomes recorded yet (`peak_1h_x` / `peak_6h_x`)._")
+        else:
+            lines.append("| Suppressed Reason | N | Saved Losses (<1.3x) | Neutral (1.3x-2.0x) | Missed 2x+ Runners | Gate Precision (Saved %) | Missed Runner Rate |")
+            lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: |")
+            for g in gate_ev:
+                lines.append(
+                    f"| `{g['reason']}` | `{g['total']}` | `{g['saved_losses']}` | `{g['neutral']}` | "
+                    f"`{g['missed_2x']}` | `{g['precision_saved_pct']:.1f}%` | `{g['missed_2x_pct']:.1f}%` |"
+                )
+
     return "\n".join(lines)
+
+
+def compute_gate_ev_summary(
+    db_path: Path, version: str | None = None, since_ts: float | None = None
+) -> list[dict[str, Any]]:
+    if not db_path.is_file():
+        return []
+    uri = f"file:{db_path.resolve()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    try:
+        cur = conn.cursor()
+        cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(alert_call_log)").fetchall()}
+        if "peak_6h_x" not in cols and "peak_1h_x" not in cols:
+            return []
+        clauses = ["dispatched = 0", "suppressed_reason != ''"]
+        params: list[Any] = []
+        if "chain" in cols:
+            clauses.append("COALESCE(chain, 'solana') = 'solana'")
+        if version and version != "all":
+            clauses.append("score_version = ?")
+            params.append(version)
+        if since_ts is not None:
+            clauses.append("alerted_at >= ?")
+            params.append(since_ts)
+        peak_expr = "COALESCE(peak_6h_x, peak_1h_x, peak_15m_x)" if "peak_6h_x" in cols else "peak_1h_x"
+        clauses.append(f"{peak_expr} IS NOT NULL")
+        rows = cur.execute(
+            f"""
+            SELECT suppressed_reason, {peak_expr} AS peak_x
+            FROM alert_call_log
+            WHERE {' AND '.join(clauses)}
+            """,
+            params,
+        ).fetchall()
+    finally:
+        conn.close()
+
+    by_reason: dict[str, list[float]] = {}
+    for reason, peak_x in rows:
+        if peak_x is None:
+            continue
+        by_reason.setdefault(str(reason), []).append(float(peak_x))
+
+    out: list[dict[str, Any]] = []
+    for reason, peaks in sorted(by_reason.items(), key=lambda kv: len(kv[1]), reverse=True):
+        n = len(peaks)
+        saved = sum(1 for p in peaks if p < 1.3)
+        missed = sum(1 for p in peaks if p >= 2.0)
+        neutral = n - saved - missed
+        out.append(
+            {
+                "reason": reason,
+                "total": n,
+                "saved_losses": saved,
+                "neutral": neutral,
+                "missed_2x": missed,
+                "precision_saved_pct": round((saved / n) * 100.0, 1) if n > 0 else 0.0,
+                "missed_2x_pct": round((missed / n) * 100.0, 1) if n > 0 else 0.0,
+            }
+        )
+    return out
 
 
 def parse_args() -> argparse.Namespace:
@@ -1068,6 +1180,11 @@ def parse_args() -> argparse.Namespace:
         help="Maximum Birdeye 1m OHLCV requests for non-live movers per run (default: 60).",
     )
     parser.add_argument(
+        "--gate-ev",
+        action="store_true",
+        help="Include Counterfactual Gate EV table from backfilled alert_call_log peaks.",
+    )
+    parser.add_argument(
         "--json-out",
         default=None,
         help="Optional file path to write structured JSON audit output.",
@@ -1078,6 +1195,15 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     report = asyncio.run(run_audit(args))
+    if args.gate_ev:
+        cfg = ScannerConfig.from_env(SCANNER_DIR / ".env")
+        db_path = SCANNER_DIR / "data" / "kintsugi.sqlite"
+        if cfg.db_path.is_file():
+            db_path = cfg.db_path
+        since_ts = (time.time() - args.since_hours * 3600.0) if args.since_hours else None
+        report["gate_ev_summary"] = compute_gate_ev_summary(
+            db_path, version=report.get("score_version"), since_ts=since_ts
+        )
     if args.json_out:
         out_p = Path(args.json_out)
         out_p.parent.mkdir(parents=True, exist_ok=True)

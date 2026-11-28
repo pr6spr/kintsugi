@@ -35,6 +35,12 @@ def compute_coiled_breakout_score(
     holder_count: int = 0,
     holder_delta: int = 0,
     retention_ratio: float = 0.75,
+    watch_expansion: float = 1.0,
+    lane_max_mcap_usd: float = 30000.0,
+    median_buyer_sol: float = 0.0,
+    terminal_diversity: int = 0,
+    alpha_wallet_hits: int = 0,
+    paid_cto_fresh: bool = False,
 ) -> RevivalScoreBreakdown:
     """
     MCap-Neutral Coiled Breakout Conviction Score (0-100), calibrated so clean +8%..+40%
@@ -121,6 +127,28 @@ def compute_coiled_breakout_score(
     )
     total = round(max(0.0, min(100.0, raw_total)), 1)
 
+    q_bonus = min(
+        14.0,
+        min(8.0, max(0, alpha_wallet_hits) * 4.0)
+        + (6.0 if paid_cto_fresh else 0.0)
+        + (3.0 if median_buyer_sol >= 1.0 else 0.0)
+        + (2.0 if terminal_diversity >= 2 else 0.0),
+    )
+    quality_score = round(
+        max(0.0, min(100.0, raw_total - impulse_pts * 0.35 + q_bonus)),
+        1,
+    )
+    mc_span = max(2000.0, lane_max_mcap_usd - 8000.0)
+    ext_mcap = 40.0 * max(0.0, min(1.0, (mcap_usd - 8000.0) / mc_span))
+    eff_exp = max(watch_expansion, 1.0 + max(0.0, price_change_5m) / 100.0)
+    ext_exp = 30.0 * max(0.0, min(1.0, (eff_exp - 1.15) / 0.85))
+    ext_5m = 20.0 * max(0.0, min(1.0, (price_change_5m - 30.0) / 60.0))
+    ext_1h = 10.0 * max(0.0, min(1.0, (price_change_1h - 45.0) / 70.0))
+    extension_risk = round(
+        max(0.0, min(100.0, ext_mcap + ext_exp + ext_5m + ext_1h)),
+        1,
+    )
+
     return RevivalScoreBreakdown(
         dormancy_pts=round(compression_pts, 1),
         buyers_pts=round(buyers_pts, 1),
@@ -132,4 +160,6 @@ def compute_coiled_breakout_score(
         velocity_pts=round(velocity_pts, 1),
         mcap_pts=round(mcap_pts, 1),
         community_pts=round(community_pts, 1),
+        quality_score=quality_score,
+        extension_risk=extension_risk,
     )

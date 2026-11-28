@@ -46,6 +46,34 @@ export function sizedBy(rule: Pick<SizingRule, 'callUsd'>): CallSize['by'] {
   return rule.callUsd > 0 ? 'ticket' : 'supply';
 }
 
+/**
+ * EV-weighted ticket multiplier by setup type and entry market cap:
+ * - `<=$9k` Organic Revival (core +23% EV edge): `1.0x`
+ * - `$9k–$14.5k` Revival: `0.5x`
+ * - `coiled_breakout` / `alpha_convergence` (contained until positive EV proven): `0.4x`
+ * - `>$14.5k` extended entries: `0.35x`
+ */
+export function evTierMultiplier(call: {
+  setupType?: string;
+  convictionLabel?: string;
+  entryMcap: number | null;
+  sourceTag?: string;
+}): number {
+  const setup = (call.setupType ?? 'revival').trim().toLowerCase();
+  const label = call.convictionLabel ?? '';
+  if (
+    setup === 'coiled_breakout' ||
+    setup === 'alpha_convergence' ||
+    /coiled\s+breakout/i.test(label) ||
+    /alpha\s+convergence/i.test(label)
+  ) {
+    return 0.4;
+  }
+  if (call.entryMcap !== null && Number.isFinite(call.entryMcap) && call.entryMcap <= 9_000) return 1.0;
+  if (call.entryMcap !== null && Number.isFinite(call.entryMcap) && call.entryMcap <= 14_500) return 0.5;
+  return 0.35;
+}
+
 export function sizeCall(call: { callPrice: number | null; supply: number | null }, venue: Pick<Venue, 'reserveBase'>, cash: number, rule: SizingRule, fills: FillModel): CallSize {
   const by = sizedBy(rule);
   const price = call.callPrice ?? 0;

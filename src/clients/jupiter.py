@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime
+import time
 from typing import Any
 import httpx
 from pydantic import SecretStr
@@ -143,6 +144,9 @@ def parse_jupiter_token(item: dict[str, Any]) -> TokenSnapshot | None:
 
 class JupiterClient:
     BASE_URL = "https://api.jup.ag/tokens/v2"
+    QUOTE_URL = "https://api.jup.ag/swap/v1/quote"
+    SOL_MINT = "So11111111111111111111111111111111111111112"
+    RT_QUOTE_CACHE_TTL_SEC = 600.0
 
     def __init__(
         self,
@@ -154,6 +158,7 @@ class JupiterClient:
         self._gate = rate_gate
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(timeout=12.0)
+        self._rt_quote_cache: dict[str, tuple[bool, float, float]] = {}
 
     async def close(self) -> None:
         if self._owns_client:
@@ -252,3 +257,90 @@ class JupiterClient:
         self, category: str = "toporganicscore", limit: int = 100
     ) -> list[TokenSnapshot]:
         return await self.get_category(category=category, interval="5m", limit=limit)
+
+    async def _get_quote_out_amount(
+        self, input_mint: str, output_mint: str, amount: int
+    ) -> int | None:
+        """
+        Returns integer `outAmount` on HTTP 200, `0` on definitive 4xx no-route/illiquid
+        responses, or `None` on transient transport / 429 / 5xx failures (never cached).
+        """
+        if amount <= 0:
+            return 0
+        async with self._gate.acquire():
+            try:
+                resp = await self._client.get(
+                    self.QUOTE_URL,
+                    params={
+                        "inputMint": input_mint,
+                        "outputMint": output_mint,
+                        "amount": str(amount),
+                        "slippageBps": "500",
+                    },
+                    headers=self._headers(),
+                )
+                if resp.status_code == 429 or resp.status_code >= 500:
+                    return None
+                if resp.status_code != 200:
+                    return 0
+                body = resp.json()
+                raw_out = (body or {}).get("outAmount") if isinstance(body, dict) else None
+                return int(raw_out) if raw_out is not None else 0
+            except (httpx.HTTPError, ValueError, TypeError):
+                return None
+
+    async def check_roundtrip_liquidity(
+        self,
+        mint: str,
+        probe_sol_lamports: int = 2_000_000_000,
+        max_loss_pct: float = 12.0,
+        now_ts: float | None = None,
+    ) -> tuple[bool, float]:
+        """
+        Probes two-sided executable liquidity via Jupiter Swap Quote API:
+          1) `SOL -> mint` for `probe_sol_lamports` (default 2 SOL)
+          2) `mint -> SOL` for the exact `outAmount` returned by leg 1
+        Computes `roundtrip_loss_pct = (1.0 - back_lamports / probe_sol_lamports) * 100.0`,
+        returning `(roundtrip_loss_pct <= max_loss_pct, roundtrip_loss_pct)` (cached 10m).
+        Blocks single-sided DLMM traps while passing liquid Meteora DBC / DAMM v2 pools.
+        """
+        clean = (mint or "").strip()
+        if not clean or probe_sol_lamports <= 0:
+            return False, 100.0
+        now = now_ts if now_ts is not None else time.time()
+
+        cached = self._rt_quote_cache.get(clean)
+        if cached is not None and (now - cached[2]) < self.RT_QUOTE_CACHE_TTL_SEC:
+            return cached[1] <= max_loss_pct, cached[1]
+
+        if len(self._rt_quote_cache) > 2000:
+            self._rt_quote_cache = {
+                m: v
+                for m, v in self._rt_quote_cache.items()
+                if (now - v[2]) < self.RT_QUOTE_CACHE_TTL_SEC
+            }
+
+        tokens_out = await self._get_quote_out_amount(
+            self.SOL_MINT, clean, probe_sol_lamports
+        )
+        if tokens_out is None:
+            return False, 100.0
+        if tokens_out <= 0:
+            self._rt_quote_cache[clean] = (False, 100.0, now)
+            return False, 100.0
+
+        back_lamports = await self._get_quote_out_amount(
+            clean, self.SOL_MINT, tokens_out
+        )
+        if back_lamports is None:
+            return False, 100.0
+        if back_lamports <= 0:
+            self._rt_quote_cache[clean] = (False, 100.0, now)
+            return False, 100.0
+
+        loss_pct = round(
+            max(0.0, (1.0 - (back_lamports / float(probe_sol_lamports))) * 100.0), 2
+        )
+        passed = loss_pct <= max_loss_pct
+        self._rt_quote_cache[clean] = (passed, loss_pct, now)
+        return passed, loss_pct

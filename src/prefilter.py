@@ -115,6 +115,7 @@ def evaluate_prefilter(
     now_ts: float | None = None,
     proactive_catalyst: bool = False,
     has_catalyst: bool = False,
+    pump_verified: bool = False,
 ) -> PrefilterVerdict:
     """
     Evaluates Age >= 90m, Contract/Holder sanity, and TWO intake paths:
@@ -128,7 +129,7 @@ def evaluate_prefilter(
     if not sym_clean or (sym_clean.upper() == "UNKNOWN" and not name_clean):
         return PrefilterVerdict(False, "missing_metadata")
 
-    if cfg.avoid_meteora and snap.is_meteora_launchpad:
+    if cfg.avoid_meteora and snap.is_meteora_launchpad and not cfg.meteora_quote_gate_enabled:
         return PrefilterVerdict(
             False, "meteora_launchpad", age_minutes=snap.age_minutes(now) or 0.0
         )
@@ -155,6 +156,19 @@ def evaluate_prefilter(
     is_ungraduated_curve = bool(snap.launchpad and not snap.graduated_pool)
     if snap.top_holders_pct > cfg.max_top_holders_pct and not is_ungraduated_curve:
         return PrefilterVerdict(False, "concentrated_holders", age_minutes=age_min)
+
+    if pump_verified and cfg.pump_verified_mode:
+        max_ver_mc = max(cfg.pump_verified_max_mcap_usd, cfg.pump_verified_armed_max_mcap_usd)
+        if snap.mcap > max_ver_mc:
+            return PrefilterVerdict(False, "mcap_above_ceiling", age_minutes=age_min)
+        if not is_ungraduated_curve and 0.0 < snap.liquidity < cfg.min_liquidity_usd:
+            return PrefilterVerdict(False, "insufficient_liquidity", age_minutes=age_min)
+        return PrefilterVerdict(
+            True,
+            "pump_verified_candidate",
+            age_minutes=age_min,
+            is_proactive_dormant=(snap.vol_5m < 25.0),
+        )
 
     # Pure Two-Stage Accumulation Mode (revival_mode = False): route directly to 1h absorption prefilter
     if not cfg.revival_mode:

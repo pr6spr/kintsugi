@@ -5,10 +5,10 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { markValue, onAssess, onPrint, openPosition, RULES } from '../src/engine.js';
-import { dexSamples, estimateVenue, incrementalFlow, isConstantProduct, isMeteoraDex, isSweetSpotCall, KintsugiReader, type SweetSpotRule } from '../src/feed.js';
+import { dexSamples, estimateVenue, incrementalFlow, isConstantProduct, isMeteoraDex, isSweetSpotCall, KintsugiReader, sweetSpotSkipReason, type SweetSpotRule } from '../src/feed.js';
 import { laneOf } from '../src/lane.js';
-import { boughtText } from '../src/screens.js';
-import { openSize, sizeCall, type SizingRule } from '../src/sizing.js';
+import { bagFigures, boughtText, positionCard } from '../src/screens.js';
+import { evTierMultiplier, openSize, sizeCall, type SizingRule } from '../src/sizing.js';
 
 const SWEET_SPOT: SweetSpotRule = { organicOnly: true, minScore: 64.0, maxScore: 80.9 };
 const KINTSUGI_SIZING: SizingRule = { callUsd: 0, supplyPct: 2.5, cashGate: true };
@@ -149,6 +149,12 @@ test('Kintsugi Paper skips COILED BREAKOUT and STEALTH ACCUMULATION calls by def
   assert.equal(isSweetSpotCall({ totalScore: 74.2, catalystEcho: true, setupType: 'coiled_breakout', convictionLabel: 'COILED BREAKOUT' }, v6Rule), true);
   assert.equal(isSweetSpotCall({ totalScore: 74.2, catalystEcho: true, setupType: 'revival', convictionLabel: 'HIGH CONVICTION CATALYST' }, v6Rule), false);
   assert.equal(isSweetSpotCall({ totalScore: 82.5, catalystEcho: false, setupType: 'revival', convictionLabel: 'HIGH CONVICTION REVIVAL' }, v6Rule), false);
+  // Pump Verified lane (Stage 2 dispatched=1 only; Stage 1 info pings never enter alert_call_log):
+  assert.equal(isSweetSpotCall({ totalScore: 79.8, catalystEcho: true, setupType: 'pump_verified', convictionLabel: 'PUMP VERIFIED' }, SWEET_SPOT), false);
+  assert.equal(isSweetSpotCall({ totalScore: 79.8, catalystEcho: true, setupType: 'pump_verified', convictionLabel: 'PUMP VERIFIED' }, { ...SWEET_SPOT, includeVerified: true }), true);
+  assert.equal(isSweetSpotCall({ totalScore: 83.2, catalystEcho: true, setupType: 'pump_verified', convictionLabel: 'PUMP VERIFIED' }, { ...SWEET_SPOT, includeVerified: true }), true);
+  assert.equal(isSweetSpotCall({ totalScore: 85.4, catalystEcho: false, setupType: 'pump_verified', convictionLabel: 'PUMP VERIFIED' }, { ...SWEET_SPOT, includeVerified: true }), false);
+  assert.equal(laneOf('PUMP VERIFIED', 79.8), 'pump verified');
   reader.close();
 });
 
@@ -401,4 +407,164 @@ test('dexSamples refreshes liquidityUsd===null bonding-curve quotes via Jupiter 
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test('KintsugiReader isolates Solana paper ledger from Robinhood EVM (chain=robinhood / 0x...) calls', () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'kintsugi-hood-isolation-')), 'kintsugi.sqlite');
+  const db = new DatabaseSync(path);
+  db.exec(`
+    CREATE TABLE alert_call_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      mint TEXT NOT NULL,
+      symbol TEXT NOT NULL,
+      name TEXT NOT NULL DEFAULT '',
+      alerted_at REAL NOT NULL,
+      total_score REAL NOT NULL,
+      conviction_label TEXT NOT NULL DEFAULT '',
+      mcap_usd REAL NOT NULL,
+      usd_price REAL,
+      liquidity_usd REAL,
+      catalyst_echo INTEGER NOT NULL DEFAULT 0,
+      dispatched INTEGER NOT NULL DEFAULT 1,
+      setup_type TEXT NOT NULL DEFAULT 'revival',
+      chain TEXT NOT NULL DEFAULT 'solana'
+    );
+    INSERT INTO alert_call_log (mint, symbol, name, alerted_at, total_score, conviction_label, mcap_usd, usd_price, liquidity_usd, catalyst_echo, dispatched, setup_type, chain) VALUES
+      ('SolMintpump11111111111111111111111111111111', 'SOLPLAY', 'Solana Play', 1795550000.0, 74.0, 'HIGH CONVICTION REVIVAL', 12000.0, 1.2e-5, 5800.0, 0, 1, 'revival', 'solana'),
+      ('0xa974cd98418ec26698d7767aa8ae0e76aa3b7777', 'GPURR', 'Miss GPURR', 1795550010.0, 73.5, 'HOOD REVIVAL', 18500.0, 0.0000185, 6200.0, 0, 1, 'hood_revival', 'robinhood');
+  `);
+  db.close();
+
+  const reader = new KintsugiReader(path);
+  const calls = reader.callsAfter(0);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.symbol, 'SOLPLAY');
+  reader.close();
+});
+
+test('alpha_convergence is isolated by default (PAPER_INCLUDE_ALPHA=0), allowed when opted in, and renders 🧠 Alpha lane', () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'kintsugi-alpha-paper-')), 'kintsugi.sqlite');
+  const db = new DatabaseSync(path);
+  db.exec(`
+    CREATE TABLE alert_call_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      mint TEXT NOT NULL,
+      symbol TEXT NOT NULL,
+      name TEXT NOT NULL DEFAULT '',
+      alerted_at REAL NOT NULL,
+      score_version TEXT NOT NULL DEFAULT 'v7.2',
+      total_score REAL NOT NULL,
+      quality_score REAL,
+      conviction_label TEXT NOT NULL DEFAULT '',
+      mcap_usd REAL NOT NULL,
+      usd_price REAL,
+      liquidity_usd REAL,
+      catalyst_echo INTEGER NOT NULL DEFAULT 0,
+      dispatched INTEGER NOT NULL DEFAULT 1,
+      setup_type TEXT NOT NULL DEFAULT 'revival',
+      chain TEXT NOT NULL DEFAULT 'solana'
+    );
+    INSERT INTO alert_call_log (mint, symbol, name, alerted_at, score_version, total_score, quality_score, conviction_label, mcap_usd, usd_price, liquidity_usd, catalyst_echo, dispatched, setup_type, chain) VALUES
+      ('RevAlphaMint111111111111111111111111111111', 'REVOK', 'Organic Revival', 1796000000.0, 'v7.2', 74.0, 74.0, 'HIGH CONVICTION REVIVAL', 8500.0, 8.5e-6, 4800.0, 0, 1, 'revival', 'solana'),
+      ('AlphaConvMint11111111111111111111111111111', 'POMPD', 'Alpha Gem', 1796000010.0, 'v7.2', 76.2, 76.2, 'ALPHA CONVERGENCE', 11200.0, 1.12e-5, 5400.0, 0, 1, 'alpha_convergence', 'solana'),
+      ('AlphaFallbackMint1111111111111111111111111', 'ALPH2', 'Alpha Label Only', 1796000020.0, 'v7.2', 84.5, 84.5, 'ALPHA CONVERGENCE', 9400.0, 9.4e-6, 5000.0, 1, 1, '', 'solana');
+  `);
+  db.close();
+
+  const reader = new KintsugiReader(path);
+  const calls = reader.callsAfter(0);
+  reader.close();
+
+  assert.equal(calls.length, 3);
+  assert.equal(calls[1]!.setupType, 'alpha_convergence');
+  assert.equal(calls[2]!.setupType, 'alpha_convergence');
+  assert.equal(laneOf(calls[1]!.convictionLabel, calls[1]!.totalScore), 'alpha convergence');
+
+  // Default (includeAlpha omitted or false): strictly excludes alpha_convergence calls
+  assert.deepEqual(
+    calls.filter(c => isSweetSpotCall(c, SWEET_SPOT)).map(c => c.symbol),
+    ['REVOK'],
+  );
+  assert.deepEqual(
+    calls.filter(c => isSweetSpotCall(c, { ...SWEET_SPOT, includeAlpha: false })).map(c => c.symbol),
+    ['REVOK'],
+  );
+  // Label-only alpha detection without setupType also excluded by default
+  assert.equal(
+    isSweetSpotCall({ totalScore: 76.0, catalystEcho: false, convictionLabel: 'ALPHA CONVERGENCE', scoreVersion: 'v7.2' }, SWEET_SPOT),
+    false,
+  );
+
+  // Opt-in includeAlpha: true allows alpha_convergence (including catalystEcho=true exemption and v7.2 81+ scores)
+  assert.deepEqual(
+    calls.filter(c => isSweetSpotCall(c, { ...SWEET_SPOT, includeAlpha: true })).map(c => c.symbol),
+    ['REVOK', 'POMPD', 'ALPH2'],
+  );
+  // Non-v7 legacy rule respects rule.maxScore (same as isStealth) and minScore floor
+  const legacyAlphaRule: SweetSpotRule = { organicOnly: true, includeAlpha: true, minScore: 64.0, maxScore: 84.9 };
+  assert.equal(
+    isSweetSpotCall({ totalScore: 83.4, catalystEcho: true, setupType: 'alpha_convergence', convictionLabel: 'ALPHA CONVERGENCE' }, legacyAlphaRule),
+    true,
+  );
+  assert.equal(
+    isSweetSpotCall({ totalScore: 86.0, catalystEcho: false, setupType: 'alpha_convergence', convictionLabel: 'ALPHA CONVERGENCE' }, legacyAlphaRule),
+    false,
+  );
+  assert.equal(
+    isSweetSpotCall({ totalScore: 63.9, catalystEcho: false, setupType: 'alpha_convergence', convictionLabel: 'ALPHA CONVERGENCE', scoreVersion: 'v7.2' }, legacyAlphaRule),
+    false,
+  );
+
+  // EV-tier sizing contains alpha_convergence at 0.4x until positive EV is proven (including label-only fallback)
+  assert.equal(evTierMultiplier({ setupType: 'alpha_convergence', entryMcap: 6_500 }), 0.4);
+  assert.equal(evTierMultiplier({ setupType: 'alpha_convergence', entryMcap: 22_000 }), 0.4);
+  assert.equal(evTierMultiplier({ setupType: 'revival', convictionLabel: 'ALPHA CONVERGENCE', entryMcap: 6_500 }), 0.4);
+
+  // sweetSpotSkipReason reports accurate single-source-of-truth reasons (exempt lanes with catalystEcho fail on score, NOT 'catalyst')
+  assert.equal(
+    sweetSpotSkipReason({ totalScore: 76.0, catalystEcho: true, setupType: 'alpha_convergence', convictionLabel: 'ALPHA CONVERGENCE', scoreVersion: 'v7.2' }, SWEET_SPOT),
+    'alpha_disabled',
+  );
+  assert.equal(
+    sweetSpotSkipReason({ totalScore: 60.0, catalystEcho: true, setupType: 'alpha_convergence', convictionLabel: 'ALPHA CONVERGENCE', scoreVersion: 'v7.2' }, { ...SWEET_SPOT, includeAlpha: true }),
+    'score_outside_sweet_spot',
+  );
+  assert.equal(
+    sweetSpotSkipReason({ totalScore: 60.0, catalystEcho: true, setupType: 'coiled_breakout', convictionLabel: 'COILED BREAKOUT', scoreVersion: 'v7.2' }, { ...SWEET_SPOT, includeCoiled: true }),
+    'score_outside_sweet_spot',
+  );
+  assert.equal(
+    sweetSpotSkipReason({ totalScore: 60.0, catalystEcho: true, setupType: 'revival', convictionLabel: 'CATALYST REVIVAL', scoreVersion: 'v7.2' }, { ...SWEET_SPOT, organicOnly: false }),
+    'score_outside_sweet_spot',
+  );
+  assert.equal(
+    sweetSpotSkipReason({ totalScore: 74.0, catalystEcho: true, setupType: 'revival', convictionLabel: 'HIGH CONVICTION CATALYST', scoreVersion: 'v7.2' }, SWEET_SPOT),
+    'catalyst',
+  );
+  assert.equal(
+    sweetSpotSkipReason({ totalScore: 76.0, catalystEcho: true, setupType: 'alpha_convergence', convictionLabel: 'ALPHA CONVERGENCE', scoreVersion: 'v7.2' }, { ...SWEET_SPOT, includeAlpha: true }),
+    null,
+  );
+
+  // Position card renders ' · 🧠 Alpha' badge cleanly
+  const state = openPosition({ at: 1_796_000_010_000, callPrice: 1.12e-5, spendUsd: 200 }, FILLS);
+  const view = positionCard({
+    epoch: 'a1b2',
+    id: 7,
+    symbol: 'POMPD',
+    name: 'Alpha Gem',
+    mint: 'AlphaConvMint11111111111111111111111111111',
+    state,
+    supply: 1_000_000_000,
+    entryMcap: 11_200,
+    lastPrice: 1.12e-5,
+    figures: bagFigures(state, 196, 100),
+    solUsd: 150,
+    liquidityUsd: 5_400,
+    owner: { timeStopMultiple: 2, timeStopMinutes: 180, stopLossPct: 40, profitLock: false, runnerTrail: false },
+    pendingMode: null,
+    closeReason: null,
+    lane: 'alpha convergence',
+  });
+  assert.ok(view.text.includes('PAPER #7 · 🧠 Alpha'), `Expected 🧠 Alpha badge in card, got:\n${view.text}`);
 });

@@ -56,10 +56,11 @@ class BirdeyeCuGovernor:
     def __init__(
         self,
         store: StateStore,
-        daily_total_cap: int = 80000,
-        screener_cap: int = 42000,
-        turbo_cap: int = 4000,
-        txs_cap: int = 34000,
+        daily_total_cap: int = 82500,
+        screener_cap: int = 37500,
+        turbo_cap: int = 7000,
+        txs_cap: int = 38000,
+        turbo_hourly_cap: int = 0,
     ) -> None:
         self._store = store
         self._daily_total_cap = daily_total_cap
@@ -68,6 +69,7 @@ class BirdeyeCuGovernor:
             "turbo": turbo_cap,
             "txs": txs_cap,
         }
+        self._turbo_hourly_cap = max(0, int(turbo_hourly_cap))
         self._lock = asyncio.Lock()
 
     @staticmethod
@@ -79,6 +81,24 @@ class BirdeyeCuGovernor:
         )
         return dt.strftime("%Y-%m-%d")
 
+    @staticmethod
+    def _utc_hour(now_ts: float | None = None) -> str:
+        dt = (
+            datetime.fromtimestamp(now_ts, tz=timezone.utc)
+            if now_ts is not None
+            else datetime.now(tz=timezone.utc)
+        )
+        return dt.strftime("%Y-%m-%dT%H")
+
+    def _turbo_paced_ceiling(self, now_ts: float) -> int:
+        if self._turbo_hourly_cap <= 0:
+            return self._bucket_caps["turbo"]
+        dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
+        elapsed_hours = dt.hour + (dt.minute / 60.0)
+        # Allows a small burst (2x hourly cap) at 00:00 UTC, then linearly unlocks up to daily cap
+        paced = int(self._turbo_hourly_cap * (elapsed_hours + 2.0))
+        return min(self._bucket_caps["turbo"], paced)
+
     async def has_budget(
         self, bucket: str, cu_cost: int, now_ts: float | None = None
     ) -> bool:
@@ -86,10 +106,15 @@ class BirdeyeCuGovernor:
             raise ValueError(f"Unknown CU bucket: {bucket}")
         if cu_cost <= 0:
             return True
-        day = self._utc_day(now_ts)
+        now = now_ts if now_ts is not None else time.time()
+        day = self._utc_day(now)
         usage = await self._store.get_daily_cu_usage(day)
-        if usage.get(bucket, 0) + cu_cost > self._bucket_caps[bucket]:
+        bucket_used = usage.get(bucket, 0)
+        if bucket_used + cu_cost > self._bucket_caps[bucket]:
             return False
+        if bucket == "turbo" and self._turbo_hourly_cap > 0:
+            if bucket_used + cu_cost > self._turbo_paced_ceiling(now):
+                return False
         return sum(usage.values()) + cu_cost <= self._daily_total_cap
 
     async def recommended_cruise_interval_sec(
@@ -115,7 +140,7 @@ class BirdeyeCuGovernor:
         remaining_sweeps = max(1.0, avail_cu / max(1, cu_cost))
 
         paced = (remaining_sec / remaining_sweeps) * 1.05
-        return max(base_interval_sec, min(215.0, paced))
+        return max(base_interval_sec, min(235.0, paced))
 
     async def try_consume(
         self, bucket: str, cu_cost: int, now_ts: float | None = None
@@ -125,7 +150,9 @@ class BirdeyeCuGovernor:
         if cu_cost <= 0:
             return True
 
-        day = self._utc_day(now_ts)
+        now = now_ts if now_ts is not None else time.time()
+        day = self._utc_day(now)
+        hour = self._utc_hour(now)
         async with self._lock:
             usage = await self._store.get_daily_cu_usage(day)
             bucket_used = usage.get(bucket, 0)
@@ -133,18 +160,24 @@ class BirdeyeCuGovernor:
 
             if bucket_used + cu_cost > self._bucket_caps[bucket]:
                 return False
+            if bucket == "turbo" and self._turbo_hourly_cap > 0:
+                if bucket_used + cu_cost > self._turbo_paced_ceiling(now):
+                    return False
             if total_used + cu_cost > self._daily_total_cap:
                 return False
 
             await self._store.add_daily_cu_usage(day, bucket, cu_cost)
+            await self._store.add_hourly_cu_usage(hour, bucket, cu_cost)
             return True
 
     async def snapshot(self, now_ts: float | None = None) -> dict[str, int]:
-        day = self._utc_day(now_ts)
+        now = now_ts if now_ts is not None else time.time()
+        day = self._utc_day(now)
         usage = await self._store.get_daily_cu_usage(day)
         return {
             "screener": usage.get("screener", 0),
             "turbo": usage.get("turbo", 0),
+            "turbo_paced_cap": self._turbo_paced_ceiling(now),
             "txs": usage.get("txs", 0),
             "total": sum(usage.values()),
             "cap": self._daily_total_cap,

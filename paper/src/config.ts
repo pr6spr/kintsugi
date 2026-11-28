@@ -74,8 +74,12 @@ export const paperConfig = {
   organicOnly: num('PAPER_ORGANIC_ONLY', 1) !== 0,
   /** Trades Mode A (`🏺 [COILED BREAKOUT]`, `<= $250k` MCap) by default in v6.0 (`PAPER_INCLUDE_COILED=1`). */
   includeCoiled: num('PAPER_INCLUDE_COILED', 1) !== 0,
+  /** Raw 0-bid Pump.fun checkmark flips are excluded from Paper by default (`PAPER_INCLUDE_VERIFIED=0`). */
+  includeVerified: num('PAPER_INCLUDE_VERIFIED', 0) !== 0,
   /** Stealth Accumulation calls are paused by default (`PAPER_INCLUDE_STEALTH=0`). */
   includeStealth: num('PAPER_INCLUDE_STEALTH', 0) !== 0,
+  /** Alpha Convergence calls are isolated from Revival Paper by default (`PAPER_INCLUDE_ALPHA=0`). */
+  includeAlpha: num('PAPER_INCLUDE_ALPHA', 0) !== 0,
   minScore,
   maxScore,
   /** First start only: 0 starts after the newest existing alert so historical calls are not replayed. */
@@ -83,6 +87,16 @@ export const paperConfig = {
   /** Normal play time rule: sold whole at 3 h unless it printed 2x the call price within 3 h. */
   timeStopMs: num('PAPER_TIME_STOP_MIN', 180) * 60_000,
   timeStopMultiple: num('PAPER_TIME_STOP_MULTIPLE', 2),
+  /** Optional fixed partial cost-derisk rung below 2.5x (e.g. 1.9x selling 40%); 0 = legacy Hopper r2_5 profile. */
+  earlyRungMultiple: num('PAPER_EARLY_RUNG_MULT', 0),
+  earlyRungShareBps: num('PAPER_EARLY_RUNG_SHARE_BPS', 4_000),
+  /** Dead-tape DOA invalidation window (minutes) and max peak multiple (30m / 1.15x legacy; 15m / 1.08x opt-in). */
+  doaMinutes: num('PAPER_DOA_MINUTES', 30),
+  doaMaxPeakMult: num('PAPER_DOA_MAX_PEAK_MULT', 1.15),
+  /** Optional one-shot +90m grace extension at 3h time-stop when spot >= +pct% and netFlow > 0 (0 = disabled). */
+  timeStopExtendMinGainPct: num('PAPER_TIME_STOP_EXTEND_GAIN_PCT', 0),
+  /** Optional EV-tier ticket sizing multiplier (`1.0x` <$9k revival, `0.5x` $9k-$14.5k revival, `0.4x` coiled). */
+  evTierSizing: num('PAPER_EV_TIER_SIZING', 0) !== 0,
   /** Trailing stops off by owner preference; `post-2.5x profit floor` and `30m dead-tape` remain active in Normal mode. */
   profitLock: num('PAPER_PROFIT_LOCK', 0) !== 0,
   runnerTrail: num('PAPER_RUNNER_TRAIL', 0) !== 0,

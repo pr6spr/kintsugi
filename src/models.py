@@ -131,6 +131,25 @@ class SwapEvent:
 
 
 @dataclass(slots=True)
+class LiveTradeEvent:
+    mint: str
+    trader: str
+    side: str  # "buy" | "sell"
+    sol_amount: float
+    token_amount: float
+    mcap_sol: float
+    signature: str
+    timestamp: float
+
+
+@dataclass(slots=True)
+class MigrationEvent:
+    mint: str
+    pool: str
+    timestamp: float
+
+
+@dataclass(slots=True)
 class SilenceAuditResult:
     passed: bool
     reason: str
@@ -139,6 +158,9 @@ class SilenceAuditResult:
     wakeup_unique_buyers: int = 0
     wakeup_buy_usd: float = 0.0
     used_rpc_fallback: bool = False
+    wakeup_ignition_wallets: list[str] = field(default_factory=list)
+    wakeup_alpha_hits: int = 0
+    wakeup_alpha_wallets: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -176,15 +198,32 @@ class WatchedCandidate:
     accum_verified: bool = False
     stealth_verified: bool = False
     initial_holders: int = 0
+    initial_top_holders_pct: float = 0.0
+    observed_peak_mcap: float = 0.0
     accum_tape_wallets: int = 0
     accum_retention_ratio: float = 0.0
     stealth_active_buckets: int = 0
     stealth_alerted_mcap: float = 0.0
+    pump_verified: bool = False
+    pump_verified_at_ts: float = 0.0
+    pump_ath_mcap: float = 0.0
     armed_lane: str = ""
     last_tape_check_ts: float = 0.0
     armed_at_ts: float = 0.0
     armed_mcap: float = 0.0
     armed_peak_mcap: float = 0.0
+    chain: str = "solana"
+    pool_address: str = ""
+    dex_id: str = ""
+    quote_symbol: str = ""
+    alpha_wallet_hits: int = 0
+    alpha_sol_spent: float = 0.0
+    alpha_wallets: list[str] = field(default_factory=list)
+    alpha_wallet_summaries: list[str] = field(default_factory=list)
+    ignition_wallets: list[str] = field(default_factory=list)
+    median_buyer_sol: float = 0.0
+    terminal_diversity: int = 0
+    paid_cto_fresh: bool = False
     last_snapshot: TokenSnapshot | None = field(default=None, repr=False)
 
     def is_hot(self, now_ts: float) -> bool:

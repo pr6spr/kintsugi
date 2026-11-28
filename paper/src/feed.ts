@@ -24,15 +24,20 @@ export interface CallRow {
   /** Total token supply in whole tokens (`mcap_usd / usd_price`), or null when unknown. */
   supply: number | null;
   totalScore: number;
+  qualityScore?: number | null;
   convictionLabel: string;
   catalystEcho: boolean;
   setupType?: string;
+  sourceTag?: string;
+  scoreVersion?: string;
 }
 
 export interface SweetSpotRule {
   organicOnly: boolean;
   includeCoiled?: boolean;
+  includeVerified?: boolean;
   includeStealth?: boolean;
+  includeAlpha?: boolean;
   minScore: number;
   maxScore: number;
 }
@@ -83,26 +88,75 @@ export function supplyOf(raw: string | null | undefined, decimals: number | null
   return Number.isFinite(value) && value > 0 ? value : null;
 }
 
-/** Whether a dispatched Kintsugi call passes the active Paper filter (Stealth 65.0-84.9, Coiled 64.0-80.9, Organic Revival 64.0-80.9). */
-export function isSweetSpotCall(
-  call: Pick<CallRow, 'catalystEcho' | 'totalScore'> & Partial<Pick<CallRow, 'setupType' | 'convictionLabel'>>,
+function isV7OrNewer(scoreVersion?: string): boolean {
+  const m = /^v(\d+(?:\.\d+)?)/i.exec((scoreVersion ?? '').trim());
+  if (!m) return false;
+  const parsed = Number(m[1]);
+  return Number.isFinite(parsed) && parsed >= 7.0;
+}
+
+export type SweetSpotSkipReason =
+  | 'alpha_disabled'
+  | 'stealth_disabled'
+  | 'verified_disabled'
+  | 'coiled_disabled'
+  | 'catalyst'
+  | 'score_outside_sweet_spot';
+
+/** Returns the exact rejection reason if a call fails the active Paper filter, or null when accepted. */
+export function sweetSpotSkipReason(
+  call: Pick<CallRow, 'catalystEcho' | 'totalScore'> &
+    Partial<Pick<CallRow, 'qualityScore' | 'setupType' | 'convictionLabel' | 'scoreVersion'>>,
   rule: SweetSpotRule,
-): boolean {
+): SweetSpotSkipReason | null {
   const setupLower = (call.setupType ?? '').trim().toLowerCase();
   const isCoiled =
     setupLower === 'coiled_breakout' ||
     /coiled\s+breakout/i.test(call.convictionLabel ?? '');
+  const isVerified =
+    setupLower === 'pump_verified' ||
+    /^pump\s+verified$/i.test((call.convictionLabel ?? '').trim());
   const isStealth =
     setupLower === 'stealth_accum' ||
     /stealth\s+accumulation/i.test(call.convictionLabel ?? '');
-  if (isCoiled && !rule.includeCoiled) return false;
-  if (isStealth && !rule.includeStealth) return false;
-  // Copycat slop deployments can set catalystEcho=true on organic Stealth/Coiled winners; only block legacy Catalyst Revivals.
-  if (!isCoiled && !isStealth && rule.organicOnly && call.catalystEcho) return false;
-  if (!Number.isFinite(call.totalScore)) return false;
-  const rounded = Math.round(call.totalScore * 10) / 10;
-  const effMax = isStealth ? rule.maxScore : Math.min(rule.maxScore, 80.9);
-  return rounded >= rule.minScore - 1e-9 && rounded <= effMax + 1e-9;
+  const isAlpha =
+    setupLower === 'alpha_convergence' ||
+    /alpha\s+convergence/i.test(call.convictionLabel ?? '');
+  if (isAlpha && !rule.includeAlpha) return 'alpha_disabled';
+  if (isStealth && !rule.includeStealth) return 'stealth_disabled';
+  if (isVerified && !rule.includeVerified) return 'verified_disabled';
+  if (isCoiled && !rule.includeCoiled) return 'coiled_disabled';
+  // Copycat slop deployments can set catalystEcho=true on organic Stealth/Coiled/Verified/Alpha winners; only block legacy Catalyst Revivals.
+  if (!isCoiled && !isVerified && !isStealth && !isAlpha && rule.organicOnly && call.catalystEcho) {
+    return 'catalyst';
+  }
+  if (!Number.isFinite(call.totalScore)) return 'score_outside_sweet_spot';
+  const isV7 = isV7OrNewer(call.scoreVersion);
+  const rawScore =
+    isV7 && typeof call.qualityScore === 'number' && Number.isFinite(call.qualityScore) && call.qualityScore > 0
+      ? Math.max(call.totalScore, call.qualityScore)
+      : call.totalScore;
+  const rounded = Math.round(rawScore * 10) / 10;
+  const monotonicV7 = isV7 || rule.maxScore >= 100;
+  const effMax = monotonicV7
+    ? 100.0
+    : isVerified
+      ? Math.max(rule.maxScore, 84.9)
+      : isStealth || isAlpha
+        ? rule.maxScore
+        : Math.min(rule.maxScore, 80.9);
+  return rounded >= rule.minScore - 1e-9 && rounded <= effMax + 1e-9
+    ? null
+    : 'score_outside_sweet_spot';
+}
+
+/** Whether a dispatched Kintsugi call passes the active Paper filter (v7.0+ monotonic 64.0-100.0; legacy v2-v6.8 capped at 80.9). */
+export function isSweetSpotCall(
+  call: Pick<CallRow, 'catalystEcho' | 'totalScore'> &
+    Partial<Pick<CallRow, 'qualityScore' | 'setupType' | 'convictionLabel' | 'scoreVersion'>>,
+  rule: SweetSpotRule,
+): boolean {
+  return sweetSpotSkipReason(call, rule) === null;
 }
 
 /** Whether a DexScreener `dexId` belongs to a Meteora pool (`meteora`, `meteoradbc`, `meteora-damm`, `meteora-dlmm`). */
@@ -200,21 +254,48 @@ export class KintsugiReader {
   private readonly path: string;
   private readonly statements = new Map<string, StatementSync>();
   private hasSetupTypeCol: boolean | null = null;
+  private hasChainCol: boolean | null = null;
+  private hasSourceTagCol: boolean | null = null;
+  private hasScoreVersionCol: boolean | null = null;
+  private hasQualityScoreCol: boolean | null = null;
 
   constructor(path: string) {
     this.path = path;
     this.db = new DatabaseSync(path, { readOnly: true, timeout: 5_000 });
   }
 
-  private hasSetupType(): boolean {
-    if (this.hasSetupTypeCol !== null) return this.hasSetupTypeCol;
+  private hasColumn(name: string): boolean {
     try {
       const cols = this.db.prepare('PRAGMA table_info(alert_call_log)').all() as Array<{ name?: string }>;
-      this.hasSetupTypeCol = cols.some(c => c.name === 'setup_type');
+      return cols.some(c => c.name === name);
     } catch {
-      this.hasSetupTypeCol = false;
+      return false;
     }
+  }
+
+  private hasSetupType(): boolean {
+    if (this.hasSetupTypeCol === null) this.hasSetupTypeCol = this.hasColumn('setup_type');
     return this.hasSetupTypeCol;
+  }
+
+  private hasChain(): boolean {
+    if (this.hasChainCol === null) this.hasChainCol = this.hasColumn('chain');
+    return this.hasChainCol;
+  }
+
+  private hasSourceTag(): boolean {
+    if (this.hasSourceTagCol === null) this.hasSourceTagCol = this.hasColumn('source_tag');
+    return this.hasSourceTagCol;
+  }
+
+  private hasScoreVersion(): boolean {
+    if (this.hasScoreVersionCol === null) this.hasScoreVersionCol = this.hasColumn('score_version');
+    return this.hasScoreVersionCol;
+  }
+
+  private hasQualityScore(): boolean {
+    if (this.hasQualityScoreCol === null) this.hasQualityScoreCol = this.hasColumn('quality_score');
+    return this.hasQualityScoreCol;
   }
 
   private prepare(sql: string): StatementSync {
@@ -232,21 +313,30 @@ export class KintsugiReader {
     return Number(row.id);
   }
 
-  /** Live dispatched calls (`dispatched = 1`) after `afterId`, oldest first. */
+  /** Live dispatched Solana calls (`dispatched = 1`, `chain = 'solana'`) after `afterId`, oldest first. */
   callsAfter(afterId: number, limit = 50): CallRow[] {
     const setupExpr = this.hasSetupType() ? 'setup_type AS setupType' : "'revival' AS setupType";
+    const sourceExpr = this.hasSourceTag() ? 'source_tag AS sourceTag' : "'' AS sourceTag";
+    const versionExpr = this.hasScoreVersion() ? 'score_version AS scoreVersion' : "'' AS scoreVersion";
+    const qualityExpr = this.hasQualityScore() ? 'quality_score AS qualityScore' : 'NULL AS qualityScore';
+    const chainFilter = this.hasChain() ? " AND COALESCE(chain, 'solana') = 'solana'" : '';
     const rows = this.prepare(`
       SELECT id AS alertId, mint, symbol, name, alerted_at AS alertedAt,
              usd_price AS entryPrice, mcap_usd AS entryMcap, liquidity_usd AS liquidityUsd,
-             total_score AS totalScore, conviction_label AS convictionLabel, catalyst_echo AS catalystEcho,
-             ${setupExpr}
+             total_score AS totalScore, ${qualityExpr}, conviction_label AS convictionLabel, catalyst_echo AS catalystEcho,
+             ${setupExpr}, ${sourceExpr}, ${versionExpr}
       FROM alert_call_log
-      WHERE id > ? AND dispatched = 1
+      WHERE id > ? AND dispatched = 1${chainFilter}
       ORDER BY id ASC
       LIMIT ?
     `).all(afterId, limit) as Array<Record<string, unknown>>;
 
-    return rows.map(raw => {
+    return rows
+      .filter(raw => {
+        const m = String(raw.mint ?? '').trim();
+        return m.length > 0 && !m.startsWith('0x') && !m.startsWith('0X');
+      })
+      .map(raw => {
       const mint = String(raw.mint ?? '');
       const entryPrice = positive(raw.entryPrice);
       const entryMcap = positive(raw.entryMcap);
@@ -257,11 +347,15 @@ export class KintsugiReader {
       const rawSetup = String(raw.setupType ?? '').trim();
       const setupType =
         rawSetup ||
-        (/stealth\s+accumulation/i.test(convictionLabel)
-          ? 'stealth_accum'
-          : /coiled\s+breakout/i.test(convictionLabel)
-            ? 'coiled_breakout'
-            : 'revival');
+        (/alpha\s+convergence/i.test(convictionLabel)
+          ? 'alpha_convergence'
+          : /stealth\s+accumulation/i.test(convictionLabel)
+            ? 'stealth_accum'
+            : /^pump\s+verified$/i.test(convictionLabel.trim())
+              ? 'pump_verified'
+              : /coiled\s+breakout/i.test(convictionLabel)
+                ? 'coiled_breakout'
+                : 'revival');
       return {
         alertId: Number(raw.alertId),
         mint,
@@ -273,9 +367,12 @@ export class KintsugiReader {
         liquidityUsd: positive(raw.liquidityUsd),
         supply: supply !== null && Number.isFinite(supply) && supply > 0 ? supply : null,
         totalScore: Number(raw.totalScore ?? 0),
+        qualityScore: positive(raw.qualityScore),
         convictionLabel,
         catalystEcho: Number(raw.catalystEcho ?? 0) !== 0,
         setupType,
+        sourceTag: String(raw.sourceTag ?? ''),
+        scoreVersion: String(raw.scoreVersion ?? ''),
       };
     });
   }

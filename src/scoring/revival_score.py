@@ -16,6 +16,8 @@ class RevivalScoreBreakdown:
     velocity_pts: float = 0.0
     mcap_pts: float = 0.0
     community_pts: float = 0.0
+    quality_score: float = 0.0
+    extension_risk: float = 0.0
 
 
 def compute_revival_score(
@@ -28,6 +30,13 @@ def compute_revival_score(
     og_rank: int | None = None,
     holder_count: int = 0,
     price_change_5m: float = 30.0,
+    price_change_1h: float = 0.0,
+    watch_expansion: float = 1.0,
+    lane_max_mcap_usd: float = 14500.0,
+    median_buyer_sol: float = 0.0,
+    terminal_diversity: int = 0,
+    alpha_wallet_hits: int = 0,
+    paid_cto_fresh: bool = False,
 ) -> RevivalScoreBreakdown:
     """
     Econometrically Calibrated v4 Revival Conviction Score (0-100):
@@ -105,6 +114,70 @@ def compute_revival_score(
     )
     total = round(max(0.0, min(100.0, raw_total)), 1)
 
+    # v7.0 2D Scoring:
+    # 1) `quality_score` (0..100, strictly monotonic — NO upper cap):
+    #    Dormancy (0..10) + Inflow (0..24) + Buyers (0..22) + Skew (0..8)
+    #    + Holders/Community (0..12) + Buyer SOL & Terminal Diversity (0..10)
+    #    + Alpha-wallet / Paid-CTO / OG Catalyst Bonus (0..14)
+    q_inflow = 24.0 * min(1.0, math.sqrt(max(0.0, net_buy_5m_usd) / 1500.0))
+    q_community = (
+        min(12.0, 2.0 + 10.0 * min(1.0, max(0, holder_count - 20) / 220.0))
+        if holder_count >= 20
+        else 0.0
+    )
+    # Strictly monotonic SOL & terminal sub-scores: neutral baseline (1.5 each) when RPC
+    # telemetry has not yet been fetched so observing real non-burner buyers (>= 0.35 SOL)
+    # or >= 1 retail terminal NEVER reduces quality_score below the pre-RPC baseline.
+    if median_buyer_sol <= 0.0:
+        q_sol = 1.5
+    elif median_buyer_sol < 0.35:
+        q_sol = 1.5 * (median_buyer_sol / 0.35)
+    else:
+        q_sol = 1.5 + 3.5 * min(1.0, (median_buyer_sol - 0.35) / 2.15)
+    if terminal_diversity <= 0:
+        q_term = 1.5
+    else:
+        q_term = min(5.0, 1.5 + 3.5 * min(1.0, terminal_diversity / 3.0))
+    q_bonus = min(
+        14.0,
+        min(8.0, max(0, alpha_wallet_hits) * 4.0)
+        + (6.0 if paid_cto_fresh else 0.0)
+        + (catalyst_pts * 0.75),
+    )
+    quality_score = round(
+        max(
+            0.0,
+            min(
+                100.0,
+                dormancy_pts
+                + q_inflow
+                + buyers_pts
+                + skew_pts
+                + q_community
+                + q_sol
+                + q_term
+                + q_bonus,
+            ),
+        ),
+        1,
+    )
+
+    # 2) `extension_risk` (0..100, hard gate <= 65.0):
+    #    MCap vs lane ceiling (0..40) + Watch/5m expansion (0..30)
+    #    + 5m over-extension (0..20 + parabolic >95% spike guard) + 1h pre-pump (0..10)
+    mc_span = max(1000.0, lane_max_mcap_usd - 5500.0)
+    ext_mcap = 40.0 * max(0.0, min(1.0, (mcap_usd - 5500.0) / mc_span))
+    eff_exp = max(watch_expansion, 1.0 + max(0.0, price_change_5m) / 100.0)
+    ext_exp = 30.0 * max(0.0, min(1.0, (eff_exp - 1.15) / 1.10))
+    ext_5m = 20.0 * max(0.0, min(1.0, (price_change_5m - 35.0) / 65.0))
+    if price_change_5m > 95.0:
+        ext_5m += min(18.0, (price_change_5m - 95.0) * 1.8)
+    ext_1h = 10.0 * max(0.0, min(1.0, (price_change_1h - 45.0) / 90.0))
+    extension_risk = round(
+        max(0.0, min(100.0, ext_mcap + ext_exp + ext_5m + ext_1h)),
+        1,
+    )
+
     if catalyst_echo and total >= 72.0:
         label = "HIGH CONVICTION CATALYST"
     elif catalyst_echo:
@@ -127,4 +200,6 @@ def compute_revival_score(
         velocity_pts=round(velocity_pts, 1),
         mcap_pts=round(mcap_pts, 1),
         community_pts=round(community_pts, 1),
+        quality_score=quality_score,
+        extension_risk=extension_risk,
     )

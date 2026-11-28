@@ -4,7 +4,7 @@
  * aligned figures in `<pre>` blocks at most 30 columns wide, ▲/▼ for direction, one button per bag that opens its
  * card, and Hopper's play chip. Telegram HTML; pure, so the layout is tested.
  */
-import { CONVICTION, duration, NORMAL, profileOf, type EngineState, type Mode } from './engine.js';
+import { duration, effectiveProfile, profileOf, type EngineState, type Mode } from './engine.js';
 import type { InlineButton, InlineKeyboard } from './telegram.js';
 import { clean, ticket } from './text.js';
 
@@ -292,8 +292,8 @@ export interface CardPanel {
   lane?: string | null;
 }
 
-function ladderSpan(mode: Mode): string {
-  const rungs = (mode === 'conviction' ? CONVICTION : NORMAL).rungs;
+function ladderSpan(state: Pick<EngineState, 'mode' | 'earlyRung'>): string {
+  const rungs = effectiveProfile(state).rungs;
   return `${rungs[0]!.multiple}×–${rungs[rungs.length - 1]!.multiple}×`;
 }
 
@@ -335,13 +335,17 @@ export function positionCard(card: CardPanel): { text: string; keyboard: InlineK
   ]);
   const sold = state.base > 0 ? 1 - state.live / state.base : 0;
   const laneBadge =
-    card.lane === 'stealth accumulation'
-      ? ' · 🧲 Stealth'
-      : card.lane === 'coiled breakout'
-        ? ' · 🏺 Coiled'
-        : card.lane === 'strong organic' || card.lane === 'high conviction'
-          ? ' · 🏺 Revival'
-          : '';
+    card.lane === 'alpha convergence'
+      ? ' · 🧠 Alpha'
+      : card.lane === 'stealth accumulation'
+        ? ' · 🧲 Stealth'
+        : card.lane === 'pump verified'
+          ? ' · ✅ Verified'
+          : card.lane === 'coiled breakout'
+            ? ' · 🏺 Coiled'
+            : card.lane === 'strong organic' || card.lane === 'high conviction'
+              ? ' · 🏺 Revival'
+              : '';
   const lines = [`${head} · Solana · PAPER #${card.id}${laneBadge}`, market];
   if (!state.closed && state.live > 0) {
     const pnl = card.figures;
@@ -357,7 +361,7 @@ export function positionCard(card: CardPanel): { text: string; keyboard: InlineK
       // A pressed switch the ledger has not reached reads "Normal → Conviction" (the span would not fit beside it).
       ['Play', card.pendingMode !== null && card.pendingMode !== state.mode
         ? `${state.mode === 'conviction' ? 'Conviction' : 'Normal'} → ${card.pendingMode === 'conviction' ? 'Conviction' : 'Normal'}`
-        : `${state.mode === 'conviction' ? 'Conviction' : 'Normal'} · ${ladderSpan(state.mode)}`],
+        : `${state.mode === 'conviction' ? 'Conviction' : 'Normal'} · ${ladderSpan(state)}`],
     ]));
     lines.push('Radar auto-sell · DUMP/CRASH sell this bag');
     lines.push(escapeHtml(rulesLine(card)));
